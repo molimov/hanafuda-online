@@ -3,13 +3,15 @@
 //   パチン（札を打つ）・めくり・取り札へ滑る音・配る音
 //   光札の着地のきらめき・タネの鈴・短冊のはためき
 //   役の音: 拍子木・琴・風鈴と盃・寺の鐘・太鼓（役の格に合わせて重ねる）
-//   読み上げ: 役名・「こいこい」「勝負」（VOICEVOX:青山龍星）
+//   読み上げ: 役名・「こいこい」「勝負」と掛け声「よっ」「でた」「お見事」（VOICEVOX:青山龍星）
+//   盛り上げ: 声に会場の残響、5文からシンバル、7文から観客のどよめき
 //
 // ブラウザは最初の操作（クリックなど）まで音を出せないので、操作のたびに unlock() する。
 
 let ctx = null;
 let master = null;
 let noiseBuf = null;
+let voiceBus = null; // 読み上げ専用: 少し大きく、会場のような残響をかける
 let enabled = localStorage.getItem('hf-sound') !== 'off';
 
 export const isEnabled = () => enabled;
@@ -34,11 +36,34 @@ export function unlock() {
     noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
     const d = noiseBuf.getChannelData(0);
     for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    voiceBus = makeVoiceBus();
   }
   if (ctx.state === 'suspended') ctx.resume();
   preloadVoices();
 }
 ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => window.addEventListener(ev, unlock, { passive: true }));
+
+// 声 → そのまま（大きめ）＋ 会場の残響（左右に広がる長めの響き）
+function makeVoiceBus() {
+  const input = ctx.createGain();
+  input.gain.value = 1.35;
+  const dry = ctx.createGain();
+  dry.gain.value = 1.0;
+  const len = Math.floor(ctx.sampleRate * 1.8);
+  const ir = ctx.createBuffer(2, len, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = ir.getChannelData(ch);
+    const pre = Math.floor(ctx.sampleRate * 0.02);
+    for (let i = pre; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2);
+  }
+  const verb = ctx.createConvolver();
+  verb.buffer = ir;
+  const wet = ctx.createGain();
+  wet.gain.value = 0.32;
+  input.connect(dry).connect(master);
+  input.connect(verb).connect(wet).connect(master);
+  return input;
+}
 
 const ready = () => enabled && ctx && ctx.state === 'running';
 const rand = (a, b) => a + Math.random() * (b - a);
@@ -126,6 +151,41 @@ function taiko(t, { peak = 0.9, low = 68 } = {}) {
   noise(t, 0.02, { freq: 3000, q: 1, peak: peak * 0.12, decay: 0.02 });
 }
 
+// シンバル（明るく長く伸びる「シャーン」）
+function crash(t, { peak = 0.25, decay = 1.6 } = {}) {
+  noise(t, decay, { type: 'highpass', freq: 5200, q: 0.4, peak, attack: 0.002, decay });
+  noise(t, decay * 0.6, { freq: 8500, q: 1.2, peak: peak * 0.6, attack: 0.002, decay: decay * 0.6 });
+  noise(t, 0.08, { freq: 2200, q: 0.8, peak: peak * 0.8, attack: 0.001, decay: 0.08 });
+}
+
+// 観客のどよめき（いくつもの帯域の雑音を、ゆらぎを付けて重ねる）
+function crowd(t, { peak = 0.12, dur = 1.8 } = {}) {
+  for (let i = 0; i < 7; i++) {
+    const src = ctx.createBufferSource();
+    src.buffer = noiseBuf;
+    src.loop = true;
+    const f = ctx.createBiquadFilter();
+    f.type = 'bandpass';
+    f.frequency.value = rand(350, 1900);
+    f.Q.value = rand(2, 5);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak / 2.5, t + 0.25);
+    g.gain.setValueAtTime(peak / 2.5, t + dur * 0.55);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    const lfo = ctx.createOscillator();
+    lfo.frequency.value = rand(3, 9);
+    const depth = ctx.createGain();
+    depth.gain.value = peak / 4;
+    lfo.connect(depth).connect(g.gain);
+    src.connect(f).connect(g).connect(master);
+    src.start(t, rand(0, 0.5));
+    src.stop(t + dur + 0.1);
+    lfo.start(t);
+    lfo.stop(t + dur + 0.1);
+  }
+}
+
 // 都節の音階（D E♭ G A B♭）
 const MIYAKO = [293.66, 311.13, 392.0, 440.0, 466.16, 587.33, 622.25, 783.99, 880.0, 932.33];
 
@@ -134,11 +194,11 @@ const MIYAKO = [293.66, 311.13, 392.0, 440.0, 466.16, 587.33, 622.25, 783.99, 88
 const VOICE = {
   五光: 'goko', 四光: 'shiko', 雨四光: 'ameshiko', 三光: 'sanko', 花見で一杯: 'hanami', 月見で一杯: 'tsukimi',
   猪鹿蝶: 'inoshikacho', 赤短: 'akatan', 青短: 'aotan', '赤短・青短の重複': 'akaao', タネ: 'tane', タン: 'tan', カス: 'kasu',
-  こいこい: 'koikoi', 勝負: 'shoubu',
+  こいこい: 'koikoi', 勝負: 'shoubu', よっ: 'yo', でた: 'deta', お見事: 'omigoto',
 };
 const voiceBufs = new Map();
-// 音声ファイル（sounds/voice/*.m4a）を作ったら true にする。それまでは読み込まず、効果音だけを鳴らす。
-const VOICE_READY = false;
+// 音声ファイル（sounds/voice/*.m4a）。作り直すときは hanafuda_design/make_voices.py
+const VOICE_READY = true;
 
 function loadVoice(key) {
   if (!voiceBufs.has(key)) {
@@ -154,10 +214,10 @@ function preloadVoices() {
   if (ctx && VOICE_READY) Object.values(VOICE).forEach(loadVoice);
 }
 
-// 言葉を順に読み上げる（最大3つ）。delay 秒後から。
+// 言葉を順に読み上げる（最大4つ）。delay 秒後から。
 export async function say(words, { delay = 0, gap = 0.1 } = {}) {
   if (!ready() || !VOICE_READY) return;
-  const bufs = await Promise.all(words.slice(0, 3).map((w) => (VOICE[w] ? loadVoice(VOICE[w]) : null)));
+  const bufs = await Promise.all(words.slice(0, 4).map((w) => (VOICE[w] ? loadVoice(VOICE[w]) : null)));
   let t = ctx.currentTime + delay;
   for (const buf of bufs) {
     if (!buf) continue;
@@ -165,7 +225,7 @@ export async function say(words, { delay = 0, gap = 0.1 } = {}) {
     src.buffer = buf;
     const g = ctx.createGain();
     g.gain.value = 1.0;
-    src.connect(g).connect(master);
+    src.connect(g).connect(voiceBus || master);
     src.start(Math.max(t, ctx.currentTime));
     t = Math.max(t, ctx.currentTime) + buf.duration + gap;
   }
@@ -217,23 +277,34 @@ export function koikoi() {
   if (!ready()) return;
   const t = ctx.currentTime;
   hyoshigi(t);
-  hyoshigi(t + 0.16, { peak: 0.7 });
-  say(['こいこい'], { delay: 0.3 });
+  hyoshigi(t + 0.14, { peak: 0.75 });
+  taiko(t + 0.3, { peak: 0.9 });
+  crash(t + 0.3, { peak: 0.16, decay: 1.2 });
+  say(['こいこい'], { delay: 0.28 });
 }
 
 // 勝負（上がり）を選んだとき
 export function shoubu() {
   if (!ready()) return;
   const t = ctx.currentTime;
-  hyoshigi(t, { peak: 0.8 });
-  say(['勝負'], { delay: 0.2 });
+  taiko(t, { peak: 1.0, low: 60 });
+  hyoshigi(t + 0.02, { peak: 0.8 });
+  crash(t + 0.05, { peak: 0.2, decay: 1.4 });
+  say(['勝負'], { delay: 0.12 });
 }
 
 // 役の音（名前と点数で選ぶ。いくつか同時にできたら一番格の高いものを鳴らす）
 export function yaku(names, points) {
   if (!ready()) return;
-  say(names, { delay: points >= 7 ? 0.45 : 0.25 });
   const t = ctx.currentTime + 0.03;
+  // 掛け声（短く言い切る）: 5文「よっ！」、7文から「でた！」、10文はさらに「おみごと！」
+  const top = names.slice(0, 2);
+  const words = points >= 10 ? ['でた', ...top, 'お見事'] : points >= 7 ? ['でた', ...top] : points >= 5 ? ['よっ', ...top] : top;
+  say(words, { delay: points >= 7 ? 0.3 : 0.16, gap: 0.07 });
+  // 盛り上げ: シンバルとどよめき
+  if (points >= 5) crash(t + 0.18, { peak: points >= 7 ? 0.28 : 0.18, decay: points >= 7 ? 2.0 : 1.4 });
+  if (points >= 7) crowd(t + 0.3, { peak: points >= 10 ? 0.22 : 0.15, dur: points >= 10 ? 3.2 : 2.4 });
+  if (points >= 10) crash(t + 1.4, { peak: 0.3, decay: 2.2 });
   const has = (n) => names.includes(n);
   if (has('五光')) {
     [0, 0.11, 0.22, 0.33].forEach((d, i) => taiko(t + d, { peak: 0.6 + i * 0.1 }));

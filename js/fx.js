@@ -276,7 +276,7 @@ function themeOf(names) {
   return 'dust';
 }
 
-const DURATION = [0, 1000, 1200, 1400, 1700];
+const DURATION = [0, 1000, 1500, 1900, 2400]; // 掛け声と役名を言い切るまで
 
 export function yaku({ names, points, who }) {
   if (!root) return Promise.resolve();
