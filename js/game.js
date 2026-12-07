@@ -20,8 +20,20 @@ function shuffle(arr, rng = Math.random) {
   return a;
 }
 
-export function newGame(rng = Math.random, totalRounds = 3) {
-  const s = { scores: [0, 0], round: 0, totalRounds, oya: 0, rng, seq: 0 };
+// ===== 部屋ごとのルール（部屋をつくる人が選ぶ。初期値はすべてオフ） =====
+export const DEFAULT_RULES = { teshi: false, kikuKasu: false, twelve: false, noSake: false };
+export const RULE_LABELS = {
+  teshi: '手四・くっつき',
+  kikuKasu: '菊に盃をカスにも数える',
+  twelve: '12局',
+  noSake: '花見・月見なし',
+};
+export const normRules = (r) => ({ ...DEFAULT_RULES, ...(r || {}) });
+export const TESHI_POINTS = 6;
+
+export function newGame(rng = Math.random, rules = {}) {
+  const R = normRules(rules);
+  const s = { scores: [0, 0], round: 0, totalRounds: R.twelve ? 12 : 3, rules: R, oya: 0, rng, seq: 0 };
   startRound(s);
   s.events = [{ t: 'deal' }];
   return s;
@@ -47,6 +59,31 @@ function startRound(s) {
   s.lastYakuPoints = [0, 0];
   s.result = null;
   s.log = [`第${s.round}局 開始（親: ${playerName(s.oya)}）`];
+  if (s.rules.teshi) checkTeshi(s);
+}
+
+// 手四: 手札に同じ月が4枚。くっつき: 手札が同じ月の2枚組4つ。どちらも配った時点で6文の上がり（親が先に見る）
+export function handSpecial(hand) {
+  const cnt = {};
+  for (const id of hand) cnt[card(id).month] = (cnt[card(id).month] || 0) + 1;
+  const four = Object.keys(cnt).filter((m) => cnt[m] === 4).map(Number);
+  if (four.length) return { name: '手四', months: four };
+  const counts = Object.values(cnt);
+  if (counts.length === 4 && counts.every((n) => n === 2)) return { name: 'くっつき', months: Object.keys(cnt).map(Number) };
+  return null;
+}
+
+function checkTeshi(s) {
+  for (const p of [s.oya, other(s.oya)]) {
+    const sp = handSpecial(s.hands[p]);
+    if (!sp) continue;
+    s.scores[p] += TESHI_POINTS;
+    s.result = { winner: p, base: TESHI_POINTS, points: TESHI_POINTS, yaku: [{ name: sp.name, points: TESHI_POINTS }], special: sp.name, months: sp.months, big: false, doubled: false };
+    s.log.push(`${playerName(p)}: ${sp.name}（${sp.months.map((m) => `${m}月`).join('・')}）で${TESHI_POINTS}文`);
+    s.phase = 'roundEnd';
+    nextOyaOrEnd(s, p);
+    return;
+  }
 }
 
 function hasFourOfMonth(ids) {
@@ -128,7 +165,7 @@ function run(s, p, action) {
     case 'koikoi': {
       if (s.phase !== 'koikoi' || s.turn !== p) throw new Error('今は選べません');
       s.koikoi[p] = true;
-      s.lastYakuPoints[p] = yakuPoints(s.captured[p]);
+      s.lastYakuPoints[p] = yakuPoints(s.captured[p], s.rules);
       s.events.push({ t: 'koikoi', p });
       s.log.push(`${playerName(p)}: こいこい！`);
       endTurn(s);
@@ -143,6 +180,7 @@ function run(s, p, action) {
       if (s.phase === 'gameEnd') {
         s.scores = [0, 0];
         s.round = 0;
+        s.oya = 0; // 新しいゲームは部屋を作った人が親
       } else if (s.phase !== 'roundEnd') throw new Error('まだ局は終わっていません');
       startRound(s);
       s.events.push({ t: 'deal' });
@@ -179,7 +217,7 @@ function collect(s, p) {
     s.captured[p].push(...cards);
     s.events.push({ t: 'capture', p, cards });
   }
-  const pts = yakuPoints(s.captured[p]);
+  const pts = yakuPoints(s.captured[p], s.rules);
   if (pts > s.lastYakuPoints[p]) {
     // 新しい役ができた（または役が伸びた）
     if (s.hands[p].length === 0) return finishRound(s, p); // 手札が無ければ自動で勝負
@@ -189,10 +227,16 @@ function collect(s, p) {
   endTurn(s);
 }
 
+// 点数の決まり
+export const OYAKEN_POINTS = 6; // 最後までどちらも上がらなかったときに親がもらう点（親権）
+export const BIG_HAND = 7; // この点以上の役で上がると2倍
+
 function endTurn(s) {
   if (s.hands[0].length === 0 && s.hands[1].length === 0) {
-    s.log.push('流局（0文）');
-    s.result = { winner: null, points: 0, yaku: [] };
+    // 最後までどちらも上がらなかった: 親権で親に6文、親はそのまま
+    s.scores[s.oya] += OYAKEN_POINTS;
+    s.result = { winner: null, oyaken: true, oya: s.oya, points: OYAKEN_POINTS, yaku: [] };
+    s.log.push(`流局 — 親権で${playerName(s.oya)}（親）に${OYAKEN_POINTS}文`);
     s.phase = 'roundEnd';
     nextOyaOrEnd(s, s.oya);
     return;
@@ -202,16 +246,17 @@ function endTurn(s) {
 }
 
 function finishRound(s, p) {
-  const yaku = computeYaku(s.captured[p]);
-  let points = yaku.reduce((a, y) => a + y.points, 0);
-  const doubled = s.koikoi[other(p)];
-  if (doubled) points *= 2; // 相手がこいこいしていたら倍
+  const yaku = computeYaku(s.captured[p], s.rules);
+  const base = yaku.reduce((a, y) => a + y.points, 0);
+  const big = base >= BIG_HAND; // 7文以上は2倍
+  const doubled = s.koikoi[other(p)]; // 相手がこいこいしていたら2倍（重なれば4倍）
+  const points = base * (big ? 2 : 1) * (doubled ? 2 : 1);
   s.scores[p] += points;
-  s.result = { winner: p, points, yaku, doubled };
+  s.result = { winner: p, base, points, yaku, big, doubled };
   s.events.push({ t: 'stop', p });
-  s.log.push(`${playerName(p)}: 勝負！ ${points}文`);
+  s.log.push(`${playerName(p)}: 勝負！ ${points}文${big || doubled ? `（${base}文${big ? '×2' : ''}${doubled ? '×2' : ''}）` : ''}`);
   s.phase = 'roundEnd';
-  nextOyaOrEnd(s, p);
+  nextOyaOrEnd(s, p); // 上がった人が次の親
 }
 
 function nextOyaOrEnd(s, nextOya) {
@@ -222,7 +267,7 @@ function nextOyaOrEnd(s, nextOya) {
 const describe = (id) => `${card(id).month}月${card(id).name}`;
 
 // ===== 役判定 =====
-export function computeYaku(ids) {
+export function computeYaku(ids, rules = DEFAULT_RULES) {
   const cs = ids.map(card);
   const has = (tag) => cs.some((c) => c.tag === tag);
   const count = (type) => cs.filter((c) => c.type === type).length;
@@ -234,8 +279,8 @@ export function computeYaku(ids) {
   else if (hikari === 4) yaku.push(rain ? { name: '雨四光', points: 7 } : { name: '四光', points: 8 });
   else if (hikari === 3 && !rain) yaku.push({ name: '三光', points: 5 });
 
-  if (has('sakura') && has('sakazuki')) yaku.push({ name: '花見で一杯', points: 5 });
-  if (has('tsuki') && has('sakazuki')) yaku.push({ name: '月見で一杯', points: 5 });
+  if (!rules.noSake && has('sakura') && has('sakazuki')) yaku.push({ name: '花見で一杯', points: 5 });
+  if (!rules.noSake && has('tsuki') && has('sakazuki')) yaku.push({ name: '月見で一杯', points: 5 });
 
   const tane = count('tane');
   if (has('inoshishi') && has('shika') && has('cho')) yaku.push({ name: '猪鹿蝶', points: 5 + (tane - 3) });
@@ -249,13 +294,13 @@ export function computeYaku(ids) {
   else if (ao) yaku.push({ name: '青短', points: 5 + (tan - 3) });
   if (tan >= 5) yaku.push({ name: 'タン', points: tan - 4 });
 
-  const kasu = count('kasu');
+  const kasu = count('kasu') + (rules.kikuKasu && has('sakazuki') ? 1 : 0); // 菊に盃をカスにも数える
   if (kasu >= 10) yaku.push({ name: 'カス', points: kasu - 9 });
 
   return yaku;
 }
 
-export const yakuPoints = (ids) => computeYaku(ids).reduce((a, y) => a + y.points, 0);
+export const yakuPoints = (ids, rules) => computeYaku(ids, rules).reduce((a, y) => a + y.points, 0);
 
 // ===== 役の進み具合（あと少しでできる役を、取り札の山の下に灰色で示すため） =====
 // mine: 自分の取り札、theirs: 相手の取り札（相手が取った札が必要な役は、もうできないので出さない）
@@ -265,10 +310,11 @@ const TAG_ID = Object.fromEntries(CARDS.filter((c) => c.tag && !['akatan', 'aota
 const AKATAN = CARDS.filter((c) => c.tag === 'akatan').map((c) => c.id);
 const AOTAN = CARDS.filter((c) => c.tag === 'aotan').map((c) => c.id);
 
-export function yakuHints(mine, theirs) {
+export function yakuHints(mine, theirs, rules = DEFAULT_RULES) {
+  rules = normRules(rules);
   const have = new Set(mine);
   const gone = new Set(theirs);
-  const done = new Set(computeYaku(mine).map((y) => y.name));
+  const done = new Set(computeYaku(mine, rules).map((y) => y.name));
   const out = { hikari: [], tane: [], tan: [], kasu: [] };
   const groupOf = (id) => card(id).type;
   const count = (type) => mine.filter((id) => card(id).type === type).length;
@@ -287,8 +333,10 @@ export function yakuHints(mine, theirs) {
   named('猪鹿蝶', [TAG_ID.inoshishi, TAG_ID.shika, TAG_ID.cho]);
   named('赤短', AKATAN);
   named('青短', AOTAN);
-  named('花見で一杯', [TAG_ID.sakura, TAG_ID.sakazuki]);
-  named('月見で一杯', [TAG_ID.tsuki, TAG_ID.sakazuki]);
+  if (!rules.noSake) {
+    named('花見で一杯', [TAG_ID.sakura, TAG_ID.sakazuki]);
+    named('月見で一杯', [TAG_ID.tsuki, TAG_ID.sakazuki]);
+  }
 
   // 光札: 雨（小野道風）以外で三光、そろえば四光へ
   const lights = ['tsuru', 'sakura', 'tsuki', 'houou'].map((t) => TAG_ID[t]);
@@ -305,7 +353,9 @@ export function yakuHints(mine, theirs) {
   };
   counted('tane', 'タネ', 5, 3);
   counted('tan', 'タン', 5, 3);
-  counted('kasu', 'カス', 10, 6);
+  // カス（菊に盃もカスに数えるときは、タネの盃も1枚として足す）
+  const kasuN = count('kasu') + (rules.kikuKasu && have.has(TAG_ID.sakazuki) ? 1 : 0);
+  if (kasuN >= 6 && kasuN < 10) out.kasu.push({ text: `カス ${kasuN}/10`, missing: [] });
   return out;
 }
 
@@ -318,6 +368,7 @@ export function viewFor(s, p) {
     scores: s.scores,
     round: s.round,
     totalRounds: s.totalRounds,
+    rules: s.rules,
     oya: s.oya,
     turn: s.turn,
     phase: s.phase,
@@ -330,7 +381,7 @@ export function viewFor(s, p) {
     drawn: s.drawn,
     drawMatches: s.drawMatches,
     koikoi: s.koikoi,
-    yaku: [computeYaku(s.captured[0]), computeYaku(s.captured[1])],
+    yaku: [computeYaku(s.captured[0], s.rules), computeYaku(s.captured[1], s.rules)],
     result: s.result,
     log: s.log.slice(-12),
   };

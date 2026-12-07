@@ -1,13 +1,13 @@
 import { CARDS } from './cards.js';
 import { cardFace, preloadCards } from './cardface.js';
-import { newGame, applyAction, viewFor } from './game.js';
+import { newGame, applyAction, viewFor, BIG_HAND, RULE_LABELS, normRules } from './game.js';
 import { Board, wait } from './board.js';
 import * as fx from './fx.js';
 import * as sound from './sound.js';
 
 const $ = (id) => document.getElementById(id);
 const PREFIX = 'hanafuda-koikoi-';
-const KANJI = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+const KANJI = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二'];
 
 // ===== 通信 =====
 // ホスト（部屋を作った人）がゲーム状態を持ち、ゲストは操作だけを送る。
@@ -19,13 +19,33 @@ let view = null; // 最新の状態（アニメーション再生後に確定）
 let selected = null; // 合う札が2枚ある手札を選んだとき
 let sending = false; // 操作を送ってから結果が届くまで
 
+// ===== 部屋のルール =====
+function chosenRules() {
+  const r = {};
+  document.querySelectorAll('.rules-set input[data-rule]').forEach((el) => (r[el.dataset.rule] = el.checked));
+  return normRules(r);
+}
+
+export function rulesText(rules) {
+  const on = Object.keys(RULE_LABELS).filter((k) => rules[k]).map((k) => RULE_LABELS[k]);
+  return on.length ? on.join('・') : '基本ルール';
+}
+
+function syncRulesSummary() {
+  $('rules-summary').textContent = rulesText(chosenRules());
+}
+
 function randomCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   return Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
 }
 
+let roomRules = normRules();
+
 function createRoom() {
   isHost = true;
+  roomRules = chosenRules();
+  $('wait-rules').textContent = `ルール: ${rulesText(roomRules)}`;
   const code = randomCode();
   peer = new Peer(PREFIX + code);
   lobbyMsg('');
@@ -46,7 +66,7 @@ function createRoom() {
     }
     conn = c;
     conn.on('open', () => {
-      if (!state) state = newGame();
+      if (!state) state = newGame(Math.random, roomRules);
       showTable();
       broadcast();
     });
@@ -212,7 +232,8 @@ const isMyTurn = (v) => v.turn === v.me;
 
 function updateHead(v, early = false) {
   const me = v.me;
-  $('round-info').textContent = `第${KANJI[v.round] ?? v.round}局 ／ ${KANJI[v.totalRounds]}局`;
+  $('round-info').textContent = `第${KANJI[v.round] ?? v.round}局 ／ ${KANJI[v.totalRounds] ?? v.totalRounds}局`;
+  $('rules-info').textContent = `ルール: ${rulesText(normRules(v.rules))}`;
   $('oya-info').textContent = `親　${v.oya === me ? 'あなた' : '相手'}`;
   if (early) return; // 点数や手番はアニメーションが終わってから更新する
   $('score-me').textContent = v.scores[me];
@@ -329,12 +350,24 @@ function renderModal(v) {
   const yakuList = (list) => `<ul class="yaku-list">${list.map((y) => `<li>${y.name}<span>${y.points}文</span></li>`).join('')}</ul>`;
   let first = null;
 
+  // 上がったときの点: 7文以上は2倍、相手がこいこいしていたらさらに2倍
+  const scoring = (base, oppKoikoi) => {
+    const big = base >= BIG_HAND;
+    const pts = base * (big ? 2 : 1) * (oppKoikoi ? 2 : 1);
+    const why = [big ? `${BIG_HAND}文以上で2倍` : '', oppKoikoi ? 'こいこい返しで2倍' : ''].filter(Boolean).join('・');
+    return { pts, why };
+  };
+  const oyaName = (p) => (p === me ? 'あなた' : '相手');
+
   if (v.phase === 'koikoi' && v.turn === me) {
+    const base = total(v.yaku[me]);
+    const { pts, why } = scoring(base, v.koikoi[1 - me]);
     $('modal-eyebrow').textContent = '役ができました';
     $('modal-title').textContent = '勝負か、こいこいか';
     $('modal-body').innerHTML =
       yakuList(v.yaku[me]) +
-      `<p class="total"><strong>${total(v.yaku[me])}</strong><span>文</span></p>` +
+      `<p class="total"><strong>${pts}</strong><span>文</span></p>` +
+      (why ? `<p class="note">${base}文 → ${why}</p>` : '') +
       `<p class="note">こいこいすると続けて役を伸ばせます。ただし相手が先に上がると、相手の得点が倍になります。</p>`;
     first = button('勝負する', 'btn-shu', () => send({ type: 'stop' }));
     button('こいこい', 'btn-line', () => send({ type: 'koikoi' }));
@@ -344,14 +377,21 @@ function renderModal(v) {
     if (r.winner == null) {
       $('modal-eyebrow').textContent = `第${KANJI[v.round]}局`;
       $('modal-title').textContent = '流局';
-      body = '<p class="note">どちらも上がれませんでした。0文です。</p>';
+      body =
+        `<p class="note">最後までどちらも上がれませんでした。親権で親（${oyaName(r.oya)}）に入ります。</p>` +
+        `<p class="total"><strong>${r.points}</strong><span>文</span></p>` +
+        `<p class="note">親は${oyaName(r.oya)}のままです。</p>`;
     } else {
       $('modal-eyebrow').textContent = `第${KANJI[v.round]}局`;
       $('modal-title').textContent = r.winner === me ? 'あなたの上がり' : '相手の上がり';
+      const why = r.special
+        ? `${r.special}（${r.months.map((m) => `${m}月`).join('・')}）で配られた時点の上がり`
+        : [r.big ? `${BIG_HAND}文以上で2倍` : '', r.doubled ? 'こいこい返しで2倍' : ''].filter(Boolean).join('・');
       body =
         yakuList(r.yaku) +
         `<p class="total"><strong>${r.points}</strong><span>文</span></p>` +
-        (r.doubled ? '<p class="note">こいこい中に上がられたので、得点は倍です。</p>' : '');
+        (why ? `<p class="note">${r.special ? why : `${r.base}文 → ${why}`}</p>` : '') +
+        (v.phase === 'roundEnd' ? `<p class="note">次の親は${oyaName(r.winner)}です。</p>` : '');
     }
     if (v.phase === 'gameEnd') {
       const a = v.scores[me];
@@ -425,6 +465,7 @@ $('btn-copy').addEventListener('click', async () => {
 });
 
 fx.initFx();
+document.querySelectorAll('.rules-set input[data-rule]').forEach((el) => el.addEventListener('change', syncRulesSummary));
 preloadCards();
 buildFan();
 
@@ -489,7 +530,8 @@ if (labMode) buildLab();
 const hashCode = location.hash.slice(1);
 if (botMode) {
   isHost = true;
-  state = newGame();
+  const fromUrl = Object.fromEntries((params.get('rules') || '').split(',').filter(Boolean).map((k) => [k, true]));
+  state = newGame(Math.random, fromUrl);
   showTable();
   broadcast();
 } else if (hashCode) {

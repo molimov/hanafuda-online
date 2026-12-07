@@ -194,6 +194,7 @@ const MIYAKO = [293.66, 311.13, 392.0, 440.0, 466.16, 587.33, 622.25, 783.99, 88
 const VOICE = {
   五光: 'goko', 四光: 'shiko', 雨四光: 'ameshiko', 三光: 'sanko', 花見で一杯: 'hanami', 月見で一杯: 'tsukimi',
   猪鹿蝶: 'inoshikacho', 赤短: 'akatan', 青短: 'aotan', '赤短・青短の重複': 'akaao', タネ: 'tane', タン: 'tan', カス: 'kasu',
+  手四: 'teshi', くっつき: 'kuttsuki',
   こいこい: 'koikoi', 勝負: 'shoubu', よっ: 'yo', でた: 'deta', お見事: 'omigoto',
 };
 const voiceBufs = new Map();

@@ -72,6 +72,9 @@ export class Board {
 
     if (!this.model || events.some((e) => e.t === 'deal')) {
       await this.deal(view);
+      if (view.result && view.result.special) {
+        await this.hooks.yaku([{ name: view.result.special, points: view.result.points }], view.result.winner === view.me ? 'あなた' : '相手');
+      }
     } else if (sequential) {
       for (const e of events) await this.step(e);
     }
@@ -291,7 +294,7 @@ export class Board {
       const cw = W * cs;
       let x0 = r.x;
       // あと少しでできる役: 山の下に灰色の文字、足りない札は山の後ろに灰色の影
-      const hints = yakuHints(m.cap[p], m.cap[1 - p]);
+      const hints = yakuHints(m.cap[p], m.cap[1 - p], this.view && this.view.rules);
       TYPES.forEach((type, gi) => {
         const ids = m.cap[p].filter((id) => CARDS[id].type === type);
         const ghosts = [...new Set(hints[type].flatMap((h) => h.missing))];

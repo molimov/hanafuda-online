@@ -18,10 +18,18 @@
   <main id="lobby" class="lobby">
     <div class="fan" id="fan" aria-hidden="true"></div>
     <h1 class="title"><span>花札</span><small>こいこい</small></h1>
-    <p class="lede">友だちと二人で、三局勝負。</p>
+    <p class="lede">友だちと二人で、こいこい勝負。</p>
 
     <div id="lobby-start" class="lobby-actions">
       <button id="btn-create" class="btn btn-shu">部屋をつくる</button>
+      <details class="rules-set">
+        <summary>ルール設定<span id="rules-summary" class="rules-summary">基本ルール</span></summary>
+        <p class="rules-base">基本: 親は部屋をつくった人から・上がった人が次の親・7文以上は2倍・こいこい返しで2倍・流局は親に6文（親権）</p>
+        <label><input type="checkbox" data-rule="teshi"> 手四・くっつき<small>配った手札に同じ月が4枚、または2枚組が4つで、すぐ6文の上がり</small></label>
+        <label><input type="checkbox" data-rule="kikuKasu"> 菊に盃をカスにも数える<small>盃をタネとカスの両方に数える</small></label>
+        <label><input type="checkbox" data-rule="twelve"> 12局で遊ぶ<small>一年分。ふだんは三局</small></label>
+        <label><input type="checkbox" data-rule="noSake"> 花見・月見なし<small>花見で一杯・月見で一杯の役をなくす</small></label>
+      </details>
       <div class="divider"><span>招待コードがある方</span></div>
       <form id="join-form" class="join">
         <label for="join-code" class="sr-only">招待コード</label>
@@ -37,6 +45,7 @@
         <input id="invite-url" readonly aria-label="招待リンク" />
         <button id="btn-copy" class="btn btn-line">リンクをコピー</button>
       </div>
+      <p id="wait-rules" class="wait-rules"></p>
       <p class="status"><span class="dot"></span>相手の参加を待っています</p>
     </div>
     <p id="lobby-msg" class="lobby-msg" role="status"></p>
@@ -91,6 +100,7 @@
 
     <aside class="log-panel">
       <h2>記録</h2>
+      <p id="rules-info" class="rules-info"></p>
       <div id="log" class="log"></div>
       <p class="credit">音声　VOICEVOX:青山龍星</p>
     </aside>
