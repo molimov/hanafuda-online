@@ -1,8 +1,13 @@
-import { CARDS, MONTHS, TYPE_LABEL } from './cards.js';
+import { CARDS } from './cards.js';
+import { cardFace, preloadCards } from './cardface.js';
 import { newGame, applyAction, viewFor } from './game.js';
+import { Board, wait } from './board.js';
+import * as fx from './fx.js';
+import * as sound from './sound.js';
 
 const $ = (id) => document.getElementById(id);
 const PREFIX = 'hanafuda-koikoi-';
+const KANJI = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
 
 // ===== 通信 =====
 // ホスト（部屋を作った人）がゲーム状態を持ち、ゲストは操作だけを送る。
@@ -10,8 +15,9 @@ let peer = null;
 let conn = null;
 let isHost = false;
 let state = null; // ホストのみ
-let view = null; // 自分に見えている状態
-let selected = null; // 2枚合う札を選んだ時の手札
+let view = null; // 最新の状態（アニメーション再生後に確定）
+let selected = null; // 合う札が2枚ある手札を選んだとき
+let sending = false; // 操作を送ってから結果が届くまで
 
 function randomCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -22,18 +28,20 @@ function createRoom() {
   isHost = true;
   const code = randomCode();
   peer = new Peer(PREFIX + code);
-  lobbyMsg('部屋を作成中…');
+  lobbyMsg('');
+  $('btn-create').disabled = true;
   peer.on('open', () => {
-    lobbyMsg('');
-    const url = `${location.origin}${location.pathname}#${code}`;
-    $('invite-url').value = url;
+    $('invite-url').value = `${location.origin}${location.pathname}#${code}`;
     $('room-code').textContent = code;
     $('lobby-start').hidden = true;
     $('lobby-wait').hidden = false;
   });
   peer.on('connection', (c) => {
     if (conn && conn.open) {
-      c.on('open', () => { c.send({ type: 'full' }); setTimeout(() => c.close(), 500); });
+      c.on('open', () => {
+        c.send({ type: 'full' });
+        setTimeout(() => c.close(), 500);
+      });
       return;
     }
     conn = c;
@@ -42,7 +50,7 @@ function createRoom() {
       showTable();
       broadcast();
     });
-    conn.on('data', onHostData);
+    conn.on('data', (msg) => msg.type === 'action' && doAction(1, msg.action));
     conn.on('close', () => toast('相手との接続が切れました'));
   });
   peer.on('error', onPeerError);
@@ -52,7 +60,7 @@ function joinRoom(code) {
   isHost = false;
   code = code.trim().toUpperCase();
   if (!code) return;
-  lobbyMsg('接続中…');
+  lobbyMsg('接続しています…');
   peer = new Peer();
   peer.on('open', () => {
     conn = peer.connect(PREFIX + code, { reliable: true });
@@ -63,162 +71,173 @@ function joinRoom(code) {
 }
 
 function onPeerError(err) {
-  const msg = {
-    'peer-unavailable': 'その部屋が見つかりません。コードを確認してください。',
-    'unavailable-id': 'コードが重複しました。もう一度作り直してください。',
-    network: 'ネットワークに接続できません。',
-  }[err.type] || `接続エラー: ${err.type}`;
+  const msg =
+    {
+      'peer-unavailable': 'その部屋が見つかりません。招待コードを確かめてください。',
+      'unavailable-id': '部屋をつくれませんでした。もう一度押してください。',
+      network: 'インターネットに接続できません。',
+    }[err.type] || `接続できませんでした（${err.type}）`;
+  $('btn-create').disabled = false;
   lobbyMsg(msg);
   toast(msg);
 }
 
-// ホスト側: ゲストからの操作を受け取る
-function onHostData(msg) {
-  if (msg.type === 'action') doAction(1, msg.action);
-}
-
-// ゲスト側: ホストから状態を受け取る
 function onGuestData(msg) {
   if (msg.type === 'state') {
-    view = msg.view;
     showTable();
-    render();
-  } else if (msg.type === 'error') toast(msg.message);
-  else if (msg.type === 'full') lobbyMsg('この部屋はすでに満員です。');
+    receive(msg.view);
+  } else if (msg.type === 'error') {
+    sending = false;
+    toast(msg.message);
+  } else if (msg.type === 'full') lobbyMsg('この部屋はすでに二人そろっています。');
 }
 
 function doAction(p, action) {
   try {
     applyAction(state, p, action);
   } catch (e) {
-    if (p === 0) toast(e.message);
-    else conn.send({ type: 'error', message: e.message });
+    if (p === 0) {
+      sending = false;
+      toast(e.message);
+    } else conn.send({ type: 'error', message: e.message });
     return;
   }
   broadcast();
 }
 
 function broadcast() {
-  view = viewFor(state, 0);
-  render();
+  receive(viewFor(state, 0));
   if (conn && conn.open) conn.send({ type: 'state', view: viewFor(state, 1) });
+  if (botMode) scheduleBot();
+}
+
+// ===== 動作確認用: ?cpu を付けると、相手を簡単なCPUにして一人で動かせる =====
+const params = new URLSearchParams(location.search);
+const labMode = params.has('lab');
+const botMode = params.has('cpu') || labMode;
+function scheduleBot() {
+  const s = state;
+  if (s.turn !== 1 || !['play', 'chooseDraw', 'koikoi'].includes(s.phase)) return;
+  board.queue.then(() => wait(700)).then(() => {
+    if (s.turn !== 1) return;
+    const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+    if (s.phase === 'play') {
+      const id = pick(s.hands[1]);
+      const m = s.field.filter((f) => CARDS[f].month === CARDS[id].month);
+      doAction(1, { type: 'play', cardId: id, targetId: m[0] });
+    } else if (s.phase === 'chooseDraw') doAction(1, { type: 'drawTarget', targetId: s.drawMatches[0] });
+    else doAction(1, { type: s.koikoi[1] ? 'stop' : 'koikoi' });
+  });
 }
 
 function send(action) {
+  if (sending) return;
+  sending = true;
   selected = null;
+  $('modal').hidden = true;
+  board.decorate({});
   if (isHost) doAction(0, action);
   else conn.send({ type: 'action', action });
 }
 
-// ===== 描画 =====
-function cardEl(id, opts = {}) {
-  const c = CARDS[id];
-  const m = MONTHS[c.month];
-  const el = document.createElement('div');
-  el.className = `card t-${c.type}${c.tag ? ` g-${c.tag}` : ''}`;
-  el.style.setProperty('--mc', m.color);
-  el.dataset.id = id;
-  el.title = `${c.month}月 ${m.name}（${c.name}）`;
-  el.innerHTML = `
-    <span class="mon">${c.month}月</span>
-    <span class="plant">${m.name}</span>
-    ${c.type === 'tan' ? `<span class="strip ${c.tag || 'plain'}">${c.tag === 'akatan' ? 'あ' : c.tag === 'aotan' ? '青' : ''}</span>` : ''}
-    ${c.type === 'hikari' ? '<span class="sun"></span>' : ''}
-    <span class="kind">${c.type === 'kasu' ? '' : c.name.replace(m.name + 'に', '')}</span>
-    <span class="badge">${TYPE_LABEL[c.type]}</span>`;
-  if (opts.onClick) {
-    el.classList.add('clickable');
-    el.addEventListener('click', opts.onClick);
+// ===== 卓 =====
+const board = new Board({
+  table: $('table'),
+  layer: $('cards-layer'),
+  zones: {
+    oppHand: $('z-opp-hand'),
+    oppCap: $('z-opp-cap'),
+    deck: $('z-deck'),
+    reveal: $('z-reveal'),
+    field: $('z-field'),
+    myCap: $('z-my-cap'),
+    myHand: $('z-my-hand'),
+    deckCount: $('deck-count'),
+  },
+  hooks: {
+    onCardClick,
+    onHover,
+    onSettled,
+    announce,
+    land: onLand,
+    yaku: onYaku,
+    sound: (name) => sound[name] && sound[name](),
+  },
+});
+
+// 札が場に着いたとき: パチンとランク別の演出
+function onLand(id, el) {
+  const card = CARDS[id];
+  sound.pachin(card.type === 'hikari' ? 1.35 : 1);
+  sound.landExtra(card.type);
+  fx.land(el, card);
+}
+
+// 役ができたとき: 全画面の演出と役の音（点数で派手さが上がる）
+async function onYaku(list, who) {
+  const names = [...list].sort((a, b) => b.points - a.points).map((y) => y.name);
+  const points = list.reduce((a, y) => a + y.points, 0);
+  sound.yaku(names, points);
+  await fx.yaku({ names, points, who });
+}
+
+function receive(v) {
+  sending = false;
+  // 新しい手が届いたら、前の状態のダイアログは閉じる（必要なら再生後にまた開く）
+  if (!view || v.phase !== view.phase || v.round !== view.round) $('modal').hidden = true;
+  sizeTable();
+  updateHead(v, true);
+  board.update(v);
+}
+
+// 札の大きさを画面に合わせて決める
+function sizeTable() {
+  const t = $('table');
+  const narrow = window.innerWidth <= 820;
+  let w;
+  if (narrow) w = Math.min((window.innerWidth - 24 - 22 - 8) / 6.95, 60);
+  else {
+    const avail = t.clientWidth - 44 - 254 - 46;
+    w = Math.min(avail / 11.95, (window.innerHeight - 360) / 7.95);
   }
-  return el;
+  w = Math.max(narrow ? 34 : 44, Math.min(84, w));
+  t.style.setProperty('--cw', `${Math.floor(w)}px`);
 }
+window.addEventListener('resize', () => {
+  sizeTable();
+  if (board.model) board.render({ instant: true });
+});
 
-function backEl() {
-  const el = document.createElement('div');
-  el.className = 'card back';
-  return el;
-}
+const isMyTurn = (v) => v.turn === v.me;
 
-function renderCaptured(container, ids, yaku) {
-  container.innerHTML = '';
-  for (const type of ['hikari', 'tane', 'tan', 'kasu']) {
-    const group = ids.filter((id) => CARDS[id].type === type);
-    const g = document.createElement('div');
-    g.className = 'cap-group';
-    g.innerHTML = `<span class="cap-label">${TYPE_LABEL[type]} ${group.length}</span>`;
-    const row = document.createElement('div');
-    row.className = 'cap-row';
-    group.forEach((id) => row.appendChild(cardEl(id)));
-    g.appendChild(row);
-    container.appendChild(g);
-  }
-  const y = document.createElement('div');
-  y.className = 'yaku-list';
-  y.textContent = yaku.length ? yaku.map((x) => `${x.name} ${x.points}点`).join(' / ') : '';
-  container.appendChild(y);
-}
-
-function render() {
-  if (!view) return;
-  const v = view;
+function updateHead(v, early = false) {
   const me = v.me;
-  const opp = 1 - me;
-  const myTurn = v.turn === me;
-
-  $('round-info').textContent = `第${v.round}局 / 全${v.totalRounds}局　親: ${v.oya === me ? 'あなた' : '相手'}`;
-  $('score-info').textContent = `あなた ${v.scores[me]}点 − 相手 ${v.scores[opp]}点`;
-  $('turn-info').textContent = v.phase === 'roundEnd' || v.phase === 'gameEnd' ? '局終了' : myTurn ? 'あなたの番' : '相手の番';
-  $('turn-info').classList.toggle('mine', myTurn);
-
-  // 相手
-  $('opp-hand').innerHTML = '';
-  for (let i = 0; i < v.oppHandCount; i++) $('opp-hand').appendChild(backEl());
-  renderCaptured($('opp-captured'), v.captured[opp], v.yaku[opp]);
-  $('opp-koikoi').hidden = !v.koikoi[opp];
+  $('round-info').textContent = `第${KANJI[v.round] ?? v.round}局 ／ ${KANJI[v.totalRounds]}局`;
+  $('oya-info').textContent = `親　${v.oya === me ? 'あなた' : '相手'}`;
+  if (early) return; // 点数や手番はアニメーションが終わってから更新する
+  $('score-me').textContent = v.scores[me];
+  $('score-opp').textContent = v.scores[1 - me];
+  const ended = v.phase === 'roundEnd' || v.phase === 'gameEnd';
+  const turn = $('turn');
+  turn.textContent = ended ? '局の終わり' : isMyTurn(v) ? 'あなたの番' : '相手の番';
+  turn.classList.toggle('mine', !ended && isMyTurn(v));
+  $('opp-koikoi').hidden = !v.koikoi[1 - me];
   $('my-koikoi').hidden = !v.koikoi[me];
+  const yakuText = (list) => list.map((y) => `${y.name} ${y.points}文`).join('　');
+  $('my-yaku').textContent = yakuText(v.yaku[me]);
+  $('opp-yaku').textContent = yakuText(v.yaku[1 - me]);
+}
 
-  // 山札・場
-  $('deck-count').textContent = v.deckCount;
-  $('drawn-slot').innerHTML = '';
-  if (v.drawn != null) $('drawn-slot').appendChild(cardEl(v.drawn));
-
-  const canPlay = myTurn && v.phase === 'play';
-  const choosingDraw = myTurn && v.phase === 'chooseDraw';
-  let targets = [];
-  if (selected != null) targets = matchesIn(v.field, selected);
-  if (choosingDraw) targets = v.drawMatches;
-
-  $('field').innerHTML = '';
-  for (const id of v.field) {
-    const isTarget = targets.includes(id);
-    const el = cardEl(id, isTarget ? { onClick: () => onFieldClick(id) } : {});
-    if (isTarget) el.classList.add('target');
-    $('field').appendChild(el);
-  }
-
-  // 自分
-  renderCaptured($('my-captured'), v.captured[me], v.yaku[me]);
-  $('my-hand').innerHTML = '';
-  for (const id of v.hand) {
-    const el = cardEl(id, canPlay ? { onClick: () => onHandClick(id) } : {});
-    if (selected === id) el.classList.add('selected');
-    if (canPlay && matchesIn(v.field, id).length) el.classList.add('matchable');
-    el.addEventListener('mouseenter', () => highlightField(id, true));
-    el.addEventListener('mouseleave', () => highlightField(id, false));
-    $('my-hand').appendChild(el);
-  }
-
-  $('hint').textContent = selected != null
-    ? '取る札を場から選んでください（もう一度手札を押すと取り消し）'
-    : choosingDraw ? '山札の札で取る札を場から選んでください'
-    : canPlay ? '手札から1枚出してください' : '';
-
-  const [meName, oppName] = me === 0 ? ['ホスト', 'ゲスト'] : ['ゲスト', 'ホスト'];
+function onSettled(v) {
+  view = v;
+  updateHead(v);
+  const [meName, oppName] = v.me === 0 ? ['ホスト', 'ゲスト'] : ['ゲスト', 'ホスト'];
   $('log').innerHTML = v.log
     .map((l) => l.replaceAll(meName, 'あなた').replaceAll(oppName, '相手'))
-    .map((l) => `<div>${escapeHtml(l)}</div>`).join('');
+    .map((l) => `<div>${escapeHtml(l)}</div>`)
+    .join('');
   $('log').scrollTop = $('log').scrollHeight;
-
+  refreshMarks();
   renderModal(v);
 }
 
@@ -226,86 +245,149 @@ function matchesIn(field, id) {
   return field.filter((f) => CARDS[f].month === CARDS[id].month);
 }
 
-function highlightField(id, on) {
-  for (const el of $('field').children) {
-    if (CARDS[+el.dataset.id].month === CARDS[id].month) el.classList.toggle('hover-match', on);
-  }
+function refreshMarks(hoverId = null) {
+  const v = view;
+  if (!v || board.busy) return;
+  const canPlay = isMyTurn(v) && v.phase === 'play' && !sending;
+  const choosingDraw = isMyTurn(v) && v.phase === 'chooseDraw' && !sending;
+  let targets = [];
+  if (selected != null) targets = matchesIn(v.field, selected);
+  else if (choosingDraw) targets = v.drawMatches;
+  const glow = hoverId != null && canPlay && selected == null ? matchesIn(v.field, hoverId) : [];
+  board.decorate({ playable: canPlay ? v.hand : [], targets, selected, glow });
+
+  $('hint').textContent =
+    selected != null
+      ? '重ねる札を場から選んでください。手札をもう一度押すと取り消せます。'
+      : choosingDraw
+        ? 'めくった札を、どちらに重ねるか選んでください。'
+        : canPlay
+          ? '手札から一枚出してください。'
+          : v.phase === 'play' || v.phase === 'chooseDraw'
+            ? '相手の番です。'
+            : '';
 }
 
-function onHandClick(id) {
-  if (selected === id) { selected = null; render(); return; }
-  const matches = matchesIn(view.field, id);
-  if (matches.length === 2) {
-    selected = id;
-    render();
+function onHover(id, on) {
+  if (!view || !view.hand.includes(id)) return;
+  refreshMarks(on ? id : null);
+}
+
+function onCardClick(id) {
+  const v = view;
+  if (!v || board.busy || sending) return;
+  if (isMyTurn(v) && v.phase === 'play' && v.hand.includes(id)) {
+    if (selected === id) {
+      selected = null;
+      refreshMarks();
+      return;
+    }
+    const m = matchesIn(v.field, id);
+    if (m.length === 2) {
+      selected = id;
+      refreshMarks();
+      return;
+    }
+    send({ type: 'play', cardId: id });
     return;
   }
-  send({ type: 'play', cardId: id });
+  if (selected != null && matchesIn(v.field, selected).includes(id)) {
+    send({ type: 'play', cardId: selected, targetId: id });
+    return;
+  }
+  if (v.phase === 'chooseDraw' && isMyTurn(v) && v.drawMatches.includes(id)) {
+    send({ type: 'drawTarget', targetId: id });
+  }
 }
 
-function onFieldClick(id) {
-  if (view.phase === 'chooseDraw') send({ type: 'drawTarget', targetId: id });
-  else if (selected != null) send({ type: 'play', cardId: selected, targetId: id });
+// 卓の中央に役名・こいこいを掲げる
+async function announce(text, who) {
+  const el = $('announce');
+  el.querySelector('.who').textContent = who;
+  el.querySelector('.name').textContent = text;
+  el.classList.remove('show');
+  void el.offsetWidth;
+  el.classList.add('show');
+  await wait(1650);
+  el.classList.remove('show');
 }
 
+// ===== ダイアログ =====
 function renderModal(v) {
   const me = v.me;
-  const modal = $('modal');
   const actions = $('modal-actions');
   actions.innerHTML = '';
   const button = (label, cls, fn) => {
     const b = document.createElement('button');
     b.textContent = label;
-    if (cls) b.className = cls;
+    b.className = `btn ${cls}`;
     b.onclick = fn;
     actions.appendChild(b);
+    return b;
   };
+  const total = (list) => list.reduce((a, y) => a + y.points, 0);
+  const yakuList = (list) => `<ul class="yaku-list">${list.map((y) => `<li>${y.name}<span>${y.points}文</span></li>`).join('')}</ul>`;
+  let first = null;
 
   if (v.phase === 'koikoi' && v.turn === me) {
-    $('modal-title').textContent = '役ができました！';
-    $('modal-body').innerHTML = yakuHtml(v.yaku[me]) + '<p>このまま勝負しますか？それとも「こいこい」で続けますか？</p>';
-    button('勝負する', 'primary', () => send({ type: 'stop' }));
-    button('こいこい', '', () => send({ type: 'koikoi' }));
-    modal.hidden = false;
+    $('modal-eyebrow').textContent = '役ができました';
+    $('modal-title').textContent = '勝負か、こいこいか';
+    $('modal-body').innerHTML =
+      yakuList(v.yaku[me]) +
+      `<p class="total"><strong>${total(v.yaku[me])}</strong><span>文</span></p>` +
+      `<p class="note">こいこいすると続けて役を伸ばせます。ただし相手が先に上がると、相手の得点が倍になります。</p>`;
+    first = button('勝負する', 'btn-shu', () => send({ type: 'stop' }));
+    button('こいこい', 'btn-line', () => send({ type: 'koikoi' }));
   } else if (v.phase === 'roundEnd' || v.phase === 'gameEnd') {
     const r = v.result;
     let body = '';
     if (r.winner == null) {
+      $('modal-eyebrow').textContent = `第${KANJI[v.round]}局`;
       $('modal-title').textContent = '流局';
-      body = '<p>どちらも役を上がれませんでした。</p>';
+      body = '<p class="note">どちらも上がれませんでした。0文です。</p>';
     } else {
-      $('modal-title').textContent = r.winner === me ? 'あなたの勝ち！' : '相手の勝ち';
-      body = yakuHtml(r.yaku) + (r.doubled ? '<p>こいこい返しで得点2倍！</p>' : '') + `<p class="big">${r.points}点</p>`;
+      $('modal-eyebrow').textContent = `第${KANJI[v.round]}局`;
+      $('modal-title').textContent = r.winner === me ? 'あなたの上がり' : '相手の上がり';
+      body =
+        yakuList(r.yaku) +
+        `<p class="total"><strong>${r.points}</strong><span>文</span></p>` +
+        (r.doubled ? '<p class="note">こいこい中に上がられたので、得点は倍です。</p>' : '');
     }
     if (v.phase === 'gameEnd') {
-      const a = v.scores[me], b = v.scores[1 - me];
-      body += `<hr><p class="big">最終結果: ${a} − ${b}　${a > b ? 'あなたの勝利！' : a < b ? '相手の勝利' : '引き分け'}</p>`;
+      const a = v.scores[me];
+      const b = v.scores[1 - me];
+      body += `<p class="final">${a > b ? 'あなたの勝ち' : a < b ? '相手の勝ち' : '引き分け'}　${a}文 対 ${b}文</p>`;
     }
     $('modal-body').innerHTML = body;
-    button(v.phase === 'gameEnd' ? 'もう一度遊ぶ' : '次の局へ', 'primary', () => send({ type: 'next' }));
-    modal.hidden = false;
+    first = button(v.phase === 'gameEnd' ? 'もう一度遊ぶ' : '次の局へ', 'btn-shu', () => send({ type: 'next' }));
   } else if (v.phase === 'koikoi') {
-    $('modal-title').textContent = '相手が考えています…';
-    $('modal-body').innerHTML = '<p>相手に役ができました。勝負かこいこいかを選んでいます。</p>';
-    modal.hidden = false;
+    $('modal-eyebrow').textContent = '相手に役ができました';
+    $('modal-title').textContent = '相手が考えています';
+    $('modal-body').innerHTML = `${yakuList(v.yaku[1 - me])}<p class="note">勝負するか、こいこいで続けるかを選んでいます。</p>`;
   } else {
-    modal.hidden = true;
+    $('modal').hidden = true;
+    return;
   }
+  $('modal').hidden = false;
+  if (first) first.focus({ preventScroll: true });
 }
 
-const yakuHtml = (yaku) => `<ul class="yaku">${yaku.map((y) => `<li>${y.name}<span>${y.points}点</span></li>`).join('')}</ul>`;
-
 function escapeHtml(s) {
-  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
 
 // ===== 画面 =====
 function showTable() {
+  if (!$('table').hidden) return;
   $('lobby').hidden = true;
   $('table').hidden = false;
+  document.body.classList.add('in-game');
+  sizeTable();
 }
 
-function lobbyMsg(t) { $('lobby-msg').textContent = t; }
+function lobbyMsg(t) {
+  $('lobby-msg').textContent = t;
+}
 
 let toastTimer;
 function toast(t) {
@@ -313,7 +395,22 @@ function toast(t) {
   el.textContent = t;
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (el.hidden = true), 3000);
+  toastTimer = setTimeout(() => (el.hidden = true), 3200);
+}
+
+// ロビーの扇（各月の代表札を一枚ずつ）
+function buildFan() {
+  const fan = $('fan');
+  const ids = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44];
+  ids.forEach((id, i) => {
+    const el = document.createElement('div');
+    el.className = 'fan-card';
+    el.style.setProperty('--r', `${-33 + (66 / 11) * i}deg`);
+    el.style.transitionDelay = `${i * 45}ms`;
+    el.innerHTML = cardFace(id);
+    fan.appendChild(el);
+  });
+  requestAnimationFrame(() => requestAnimationFrame(() => fan.classList.add('open')));
 }
 
 $('btn-create').addEventListener('click', createRoom);
@@ -323,12 +420,82 @@ $('join-form').addEventListener('submit', (e) => {
 });
 $('btn-copy').addEventListener('click', async () => {
   await navigator.clipboard.writeText($('invite-url').value);
-  toast('コピーしました');
+  $('btn-copy').textContent = 'コピーしました';
+  setTimeout(() => ($('btn-copy').textContent = 'リンクをコピー'), 2000);
 });
+
+fx.initFx();
+preloadCards();
+buildFan();
+
+// 効果音のオン・オフ
+const soundBtn = $('btn-sound');
+const syncSoundBtn = () => {
+  soundBtn.setAttribute('aria-pressed', String(sound.isEnabled()));
+  soundBtn.textContent = sound.isEnabled() ? '音 あり' : '音 なし';
+};
+soundBtn.addEventListener('click', () => {
+  sound.setEnabled(!sound.isEnabled());
+  syncSoundBtn();
+  if (sound.isEnabled()) sound.pachin(0.8);
+});
+syncSoundBtn();
+
+// 演出の試験台（?lab）: 着地・役・音をボタンで出して、みんなで相談するため
+function buildLab() {
+  const sample = (type) => ({ type, name: type === 'tan-blue' ? '青短' : '', ...(type === 'tan-blue' ? { type: 'tan' } : {}) });
+  const fieldEl = () => {
+    const id = board.model && board.model.field[0];
+    return id != null ? board.els.get(String(id)) : null;
+  };
+  const yakuList = [['カス', 1], ['タネ', 1], ['タン', 1], ['赤短', 5], ['青短', 5], ['猪鹿蝶', 5], ['花見で一杯', 5], ['月見で一杯', 5], ['三光', 5], ['雨四光', 7], ['四光', 8], ['赤短・青短の重複', 10], ['五光', 10]];
+  const panel = document.createElement('div');
+  panel.className = 'lab';
+  panel.innerHTML = `<button class="lab-toggle" type="button">演出の試験台 ▾</button><h3>着地（場の左上の札で）</h3><div class="row" data-g="land"></div>
+    <h3>役（全画面）</h3><div class="row" data-g="yaku"></div>
+    <h3>音</h3><div class="row" data-g="sound"></div>`;
+  const add = (g, label, fn) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = fn;
+    panel.querySelector(`[data-g="${g}"]`).appendChild(b);
+  };
+  [['光札', 'hikari'], ['タネ', 'tane'], ['短冊', 'tan'], ['青短', 'tan-blue'], ['カス', 'kasu']].forEach(([label, type]) => add('land', label, () => {
+    const card = sample(type);
+    sound.pachin(card.type === 'hikari' ? 1.35 : 1);
+    sound.landExtra(card.type);
+    fx.land(fieldEl(), card);
+  }));
+  yakuList.forEach(([name, pts]) => add('yaku', `${name} ${pts}`, () => onYaku([{ name, points: pts }], 'あなた')));
+  [['パチン', () => sound.pachin()], ['めくり', sound.flip], ['取る', sound.swish], ['配る', sound.deal], ['こいこい', sound.koikoi], ['勝負', sound.shoubu]].forEach(([l, f]) => add('sound', l, f));
+  panel.querySelector('.lab-toggle').onclick = () => panel.classList.toggle('closed');
+  document.body.appendChild(panel);
+
+  // ?lab&fire=光札 / ?lab&fire=五光 のように、読み込み後に自動で出す（確認・共有用）
+  const fire = params.get('fire');
+  if (fire) {
+    const go = () => {
+      // 配り終わって卓が落ち着いてから
+      if (board.busy || !board.model) return setTimeout(go, 100);
+      const btn = [...panel.querySelectorAll('button')].find((b) => b.textContent === fire || b.textContent.startsWith(`${fire} `));
+      if (btn) btn.click();
+    };
+    setTimeout(go, Number(params.get('at') || 2200));
+  }
+}
+if (labMode) buildLab();
 
 // 招待リンク（#コード）から開いた場合は自動で参加
 const hashCode = location.hash.slice(1);
-if (hashCode) {
+if (botMode) {
+  isHost = true;
+  state = newGame();
+  showTable();
+  broadcast();
+} else if (hashCode) {
   $('join-code').value = hashCode;
   joinRoom(hashCode);
 }
+
+// 招待リンクを開き直した（#以降だけ変わった）場合は読み込み直して参加し直す
+window.addEventListener('hashchange', () => location.reload());

@@ -1,2 +1,6 @@
 .DS_Store
 .claude/
+__pycache__/
+*.blend1
+# 読み上げ音声の生成は準備中（VOICEVOX のエンジンが動いてから）
+hanafuda_design/make_voices.py
