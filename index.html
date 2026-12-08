@@ -18,10 +18,18 @@
   <main id="lobby" class="lobby">
     <div class="fan" id="fan" aria-hidden="true"></div>
     <h1 class="title"><span>花札</span><small>こいこい</small></h1>
-    <p class="lede">友だちと二人で、こいこい勝負。</p>
+    <p class="lede">友だちと、またはCPUと、こいこい勝負。</p>
 
     <div id="lobby-start" class="lobby-actions">
       <button id="btn-create" class="btn btn-shu">部屋をつくる</button>
+      <div class="cpu-row">
+        <button id="btn-cpu" class="btn btn-line" type="button">CPUと対戦する</button>
+        <div class="seg" role="radiogroup" aria-label="CPUの強さ">
+          <label><input type="radio" name="cpu-level" value="weak"><span>弱い</span></label>
+          <label><input type="radio" name="cpu-level" value="normal" checked><span>普通</span></label>
+          <label><input type="radio" name="cpu-level" value="strong"><span>強い</span></label>
+        </div>
+      </div>
       <details class="rules-set">
         <summary>ルール設定<span id="rules-summary" class="rules-summary">基本ルール</span></summary>
         <p class="rules-base">基本: 親は部屋をつくった人から・上がった人が次の親・7文以上は2倍・こいこい返しで2倍・流局は親に6文（親権）</p>
@@ -29,6 +37,11 @@
         <label><input type="checkbox" data-rule="kikuKasu"> 菊に盃をカスにも数える<small>盃をタネとカスの両方に数える</small></label>
         <label><input type="checkbox" data-rule="twelve"> 12局で遊ぶ<small>一年分。ふだんは三局</small></label>
         <label><input type="checkbox" data-rule="noSake"> 花見・月見なし<small>花見で一杯・月見で一杯の役をなくす</small></label>
+        <label><input type="checkbox" data-rule="ameNagare"> 雨流れ<small>雨（柳に小野道風）を取ると、花見で一杯・月見で一杯が無効になる</small></label>
+        <p class="rules-group">札の配り方</p>
+        <label><input type="radio" name="deal" value="random" checked> 完全ランダム<small>ふつうに切って配る</small></label>
+        <label><input type="radio" name="deal" value="balanced"> 点の取りやすさをそろえる<small>二人の手札の強さがそろうように配る</small></label>
+        <label><input type="radio" name="deal" value="big"> 大きな役が出やすい<small>二人とも大きな役を狙える札がそろいやすい</small></label>
       </details>
       <div class="divider"><span>招待コードがある方</span></div>
       <form id="join-form" class="join">
@@ -59,16 +72,17 @@
       <div class="scores">
         <span class="who">あなた</span><strong id="score-me">0</strong><span class="mon">文</span>
         <span class="sep"></span>
-        <strong id="score-opp">0</strong><span class="mon">文</span><span class="who">相手</span>
+        <strong id="score-opp">0</strong><span class="mon">文</span><span class="who" id="score-opp-name">相手</span>
       </div>
       <div class="head-right">
+        <button id="btn-log" class="log-btn" type="button" aria-expanded="false">記録</button>
         <button id="btn-sound" class="sound-btn" type="button" aria-pressed="true" title="効果音のオン・オフ">音</button>
         <div id="turn" class="turn"></div>
       </div>
     </header>
 
     <div class="opp-row">
-      <div class="side-label">相手 <em id="opp-koikoi" class="koikoi" hidden>こいこい中</em></div>
+      <div class="side-label"><span id="opp-name">相手</span> <em id="opp-koikoi" class="koikoi" hidden>こいこい中</em></div>
       <div id="z-opp-hand" class="z z-opp-hand"></div>
       <div id="z-opp-cap" class="z z-cap">
         <div class="cap-labels"><span data-type="hikari">光 <b class="n">0</b></span><span data-type="tane">種 <b class="n">0</b></span><span data-type="tan">短 <b class="n">0</b></span><span data-type="kasu">カス <b class="n">0</b></span></div>

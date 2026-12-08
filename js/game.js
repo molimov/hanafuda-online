@@ -21,12 +21,19 @@ function shuffle(arr, rng = Math.random) {
 }
 
 // ===== 部屋ごとのルール（部屋をつくる人が選ぶ。初期値はすべてオフ） =====
-export const DEFAULT_RULES = { teshi: false, kikuKasu: false, twelve: false, noSake: false };
+export const DEFAULT_RULES = { teshi: false, kikuKasu: false, twelve: false, noSake: false, ameNagare: false, dealMode: 'random' };
 export const RULE_LABELS = {
   teshi: '手四・くっつき',
   kikuKasu: '菊に盃をカスにも数える',
   twelve: '12局',
   noSake: '花見・月見なし',
+  ameNagare: '雨流れ',
+};
+// 札の配り方
+export const DEAL_LABELS = {
+  random: '完全ランダム',
+  balanced: '点の取りやすさをそろえる',
+  big: '大きな役が出やすい',
 };
 export const normRules = (r) => ({ ...DEFAULT_RULES, ...(r || {}) });
 export const TESHI_POINTS = 6;
@@ -39,12 +46,69 @@ export function newGame(rng = Math.random, rules = {}) {
   return s;
 }
 
-function startRound(s) {
-  // 場に同じ月が4枚揃ったら配り直し
+// 役づくりの材料としての札の値打ち（配り方の判定と CPU の考えに使う）
+export function cardValue(id) {
+  const c = card(id);
+  if (c.type === 'hikari') return c.tag === 'ame' ? 3 : 5;
+  if (c.type === 'tane') return ['inoshishi', 'shika', 'cho', 'sakazuki'].includes(c.tag) ? 3.5 : 1.5;
+  if (c.type === 'tan') return c.tag === 'akatan' || c.tag === 'aotan' ? 2.5 : 1.2;
+  return 0.5;
+}
+
+// 手札の「点の取りやすさ」: 札そのものの値打ち＋場の札をすぐ取れる見込み
+function handPotential(hand, field) {
+  const fieldMonths = new Map();
+  for (const f of field) fieldMonths.set(card(f).month, (fieldMonths.get(card(f).month) || 0) + cardValue(f));
+  let v = 0;
+  for (const id of hand) {
+    v += cardValue(id);
+    const m = card(id).month;
+    if (fieldMonths.has(m)) v += 1.2 + fieldMonths.get(m) * 0.6;
+  }
+  return v;
+}
+
+function oneDeal(rng) {
   let deck;
   do {
-    deck = shuffle(CARDS.map((c) => c.id), s.rng);
-  } while (hasFourOfMonth(deck.slice(16, 24)));
+    deck = shuffle(CARDS.map((c) => c.id), rng);
+  } while (hasFourOfMonth(deck.slice(16, 24))); // 場に同じ月が4枚揃ったら配り直し
+  return deck;
+}
+
+// 配り方: random はそのまま。balanced は二人の手札の取りやすさがそろう配りを、
+// big は二人とも大きな役を狙いやすい（値打ちの高い札が手札・場・山の上にそろう）配りを、たくさんの候補から選ぶ。
+function dealDeck(s) {
+  const mode = s.rules.dealMode;
+  if (mode !== 'balanced' && mode !== 'big') return oneDeal(s.rng);
+  let best = null;
+  let bestScore = -Infinity;
+  for (let i = 0; i < 300; i++) {
+    const deck = oneDeal(s.rng);
+    const field = deck.slice(16, 24);
+    const p0 = handPotential(deck.slice(0, 8), field);
+    const p1 = handPotential(deck.slice(8, 16), field);
+    const raw = (h) => h.reduce((a, id) => a + cardValue(id), 0);
+    // 差は「取りやすさ」と「札そのものの値打ち」の両方で見る
+    const gap = Math.abs(p0 - p1) + Math.abs(raw(deck.slice(0, 8)) - raw(deck.slice(8, 16)));
+    let score;
+    if (mode === 'balanced') {
+      score = -gap * 3 + Math.min(p0, p1) * 0.3;
+    } else {
+      const soon = deck.slice(24, 36).reduce((a, id) => a + cardValue(id), 0);
+      const onField = field.reduce((a, id) => a + cardValue(id), 0);
+      score = p0 + p1 + onField * 0.6 + soon * 0.5 - gap * 0.8;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = deck;
+    }
+  }
+  return best;
+}
+
+function startRound(s) {
+  const deck = dealDeck(s);
   s.round += 1;
   s.hands = [deck.slice(0, 8), deck.slice(8, 16)];
   s.field = deck.slice(16, 24);
@@ -279,8 +343,10 @@ export function computeYaku(ids, rules = DEFAULT_RULES) {
   else if (hikari === 4) yaku.push(rain ? { name: '雨四光', points: 7 } : { name: '四光', points: 8 });
   else if (hikari === 3 && !rain) yaku.push({ name: '三光', points: 5 });
 
-  if (!rules.noSake && has('sakura') && has('sakazuki')) yaku.push({ name: '花見で一杯', points: 5 });
-  if (!rules.noSake && has('tsuki') && has('sakazuki')) yaku.push({ name: '月見で一杯', points: 5 });
+  // 花見・月見で一杯（「花見・月見なし」なら無し。「雨流れ」なら雨の札を持つと無効）
+  const sakeOk = !rules.noSake && !(rules.ameNagare && rain);
+  if (sakeOk && has('sakura') && has('sakazuki')) yaku.push({ name: '花見で一杯', points: 5 });
+  if (sakeOk && has('tsuki') && has('sakazuki')) yaku.push({ name: '月見で一杯', points: 5 });
 
   const tane = count('tane');
   if (has('inoshishi') && has('shika') && has('cho')) yaku.push({ name: '猪鹿蝶', points: 5 + (tane - 3) });
@@ -323,6 +389,7 @@ export function yakuHints(mine, theirs, rules = DEFAULT_RULES) {
   const named = (name, ids) => {
     if (done.has(name)) return;
     const missing = ids.filter((id) => !have.has(id));
+    if (missing.length === 0) return; // もうそろっている（赤短・青短の重複など、別の名前で成立している）
     const got = ids.length - missing.length;
     if (got === 0 || missing.length > 2 || missing.some((id) => gone.has(id))) return;
     // 文字は「最初に足りない札」の山に、影はそれぞれの札の山に出す
@@ -333,7 +400,7 @@ export function yakuHints(mine, theirs, rules = DEFAULT_RULES) {
   named('猪鹿蝶', [TAG_ID.inoshishi, TAG_ID.shika, TAG_ID.cho]);
   named('赤短', AKATAN);
   named('青短', AOTAN);
-  if (!rules.noSake) {
+  if (!rules.noSake && !(rules.ameNagare && have.has(TAG_ID.ame))) {
     named('花見で一杯', [TAG_ID.sakura, TAG_ID.sakazuki]);
     named('月見で一杯', [TAG_ID.tsuki, TAG_ID.sakazuki]);
   }

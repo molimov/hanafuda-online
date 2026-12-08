@@ -201,9 +201,9 @@ export class Board {
 
   oppHandCenter(i, n) {
     const r = this.rect(this.zones.oppHand);
-    const { W } = this.size();
-    const s = 0.62;
-    const step = W * s * 0.72;
+    const { W, H } = this.size();
+    const s = Math.min(0.62, (r.h - 2) / H); // 低い場所（スマホ）では裏の札も小さく
+    const step = n > 1 ? Math.min(W * s * 0.72, (r.w - W * s) / (n - 1)) : 0; // 狭ければ重ねて収める
     const total = W * s + step * (n - 1);
     return { cx: r.x + (r.w - total) / 2 + (W * s) / 2 + step * i, cy: r.y + r.h / 2, s };
   }
@@ -269,7 +269,8 @@ export class Board {
 
     // 自分の手札
     const hr = this.rect(this.zones.myHand);
-    const hs = Math.min(1.12, (hr.h - 6) / H);
+    const narrow = window.innerWidth <= 820;
+    const hs = Math.min(narrow ? 1.45 : 1.12, (hr.h - 10) / H, narrow ? (hr.w / 4.2) / W : 9); // スマホは余った高さの分だけ大きく
     const hw = W * hs;
     const n = m.hand.length;
     const hstep = n > 1 ? Math.min(hw + W * 0.16, (hr.w - hw) / (n - 1)) : 0;
@@ -277,7 +278,8 @@ export class Board {
     m.hand.forEach((id, i) => {
       // ゆるい扇形に並べる（手に持っているように）
       const d = i - (n - 1) / 2;
-      add(id, id, { cx: hr.x + (hr.w - htotal) / 2 + hw / 2 + hstep * i, cy: hr.y + hr.h / 2 + d * d * 0.8, s: hs, rot: d * 1.4 }, { z: 60 + i });
+      const arc = narrow ? 0.35 : 0.8; // スマホは扇を浅くして画面の下にはみ出さない
+      add(id, id, { cx: hr.x + (hr.w - htotal) / 2 + hw / 2 + hstep * i, cy: hr.y + hr.h / 2 + d * d * arc - (narrow ? 3 : 0), s: hs, rot: d * (narrow ? 1.0 : 1.4) }, { z: 60 + i });
     });
 
     // 相手の手札（裏向き）
@@ -373,8 +375,14 @@ export class Board {
       const c = CARDS[face];
       el.dataset.month = c.month;
       el.setAttribute('aria-label', `${c.month}月 ${c.name}`);
-      el.addEventListener('click', () => this.hooks.onCardClick(face));
-      el.addEventListener('mouseenter', () => this.hooks.onHover(face, true));
+      // 指で触ったか（タッチ）を覚えておき、クリックのときに一緒に渡す
+      el.addEventListener('pointerdown', (ev) => (this.lastPointer = ev.pointerType));
+      el.addEventListener('click', () => {
+        const kind = this.lastPointer || 'mouse';
+        this.lastPointer = null;
+        this.hooks.onCardClick(face, kind);
+      });
+      el.addEventListener('mouseenter', () => this.lastPointer !== 'touch' && this.hooks.onHover(face, true));
       el.addEventListener('mouseleave', () => this.hooks.onHover(face, false));
       el.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter' || ev.key === ' ') {
@@ -391,7 +399,7 @@ export class Board {
   // 出せる札・選べる札などの見た目
   decorate(marks) {
     this.marks = marks;
-    const { playable = [], targets = [], selected = null, glow = [] } = marks;
+    const { playable = [], targets = [], selected = null, glow = [], armed = null } = marks;
     for (const [key, el] of this.els) {
       const id = Number(key);
       const isCard = /^\d+$/.test(key);
@@ -400,6 +408,7 @@ export class Board {
       el.classList.toggle('target', isCard && targets.includes(id));
       el.classList.toggle('selected', isCard && selected === id);
       el.classList.toggle('glow', isCard && glow.includes(id));
+      el.classList.toggle('armed', isCard && armed === id);
       el.tabIndex = can ? 0 : -1;
       if (can) el.setAttribute('role', 'button');
       else el.removeAttribute('role');

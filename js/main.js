@@ -1,6 +1,7 @@
 import { CARDS } from './cards.js';
 import { cardFace, preloadCards } from './cardface.js';
-import { newGame, applyAction, viewFor, BIG_HAND, RULE_LABELS, normRules } from './game.js';
+import { newGame, applyAction, viewFor, BIG_HAND, RULE_LABELS, DEAL_LABELS, normRules } from './game.js';
+import * as AI from './ai.js';
 import { Board, wait } from './board.js';
 import * as fx from './fx.js';
 import * as sound from './sound.js';
@@ -23,11 +24,13 @@ let sending = false; // 操作を送ってから結果が届くまで
 function chosenRules() {
   const r = {};
   document.querySelectorAll('.rules-set input[data-rule]').forEach((el) => (r[el.dataset.rule] = el.checked));
+  r.dealMode = (document.querySelector('.rules-set input[name="deal"]:checked') || {}).value || 'random';
   return normRules(r);
 }
 
 export function rulesText(rules) {
   const on = Object.keys(RULE_LABELS).filter((k) => rules[k]).map((k) => RULE_LABELS[k]);
+  if (rules.dealMode && rules.dealMode !== 'random') on.push(`配り方: ${DEAL_LABELS[rules.dealMode]}`);
   return on.length ? on.join('・') : '基本ルール';
 }
 
@@ -132,22 +135,38 @@ function broadcast() {
 }
 
 // ===== 動作確認用: ?cpu を付けると、相手を簡単なCPUにして一人で動かせる =====
+// ===== CPU 戦 =====
+// あなたがホスト（親から）、CPU は相手側（プレイヤー1）。CPU は js/ai.js の考えで打つ。
 const params = new URLSearchParams(location.search);
 const labMode = params.has('lab');
-const botMode = params.has('cpu') || labMode;
+let botMode = false;
+let botLevel = 'normal';
+let botBusy = false;
+
 function scheduleBot() {
   const s = state;
-  if (s.turn !== 1 || !['play', 'chooseDraw', 'koikoi'].includes(s.phase)) return;
-  board.queue.then(() => wait(700)).then(() => {
-    if (s.turn !== 1) return;
-    const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
-    if (s.phase === 'play') {
-      const id = pick(s.hands[1]);
-      const m = s.field.filter((f) => CARDS[f].month === CARDS[id].month);
-      doAction(1, { type: 'play', cardId: id, targetId: m[0] });
-    } else if (s.phase === 'chooseDraw') doAction(1, { type: 'drawTarget', targetId: s.drawMatches[0] });
-    else doAction(1, { type: s.koikoi[1] ? 'stop' : 'koikoi' });
+  if (botBusy || s.turn !== 1 || !['play', 'chooseDraw', 'koikoi'].includes(s.phase)) return;
+  botBusy = true;
+  const seq = s.seq;
+  board.queue.then(() => wait(650)).then(() => {
+    botBusy = false;
+    if (s.turn !== 1 || s.seq !== seq) return;
+    const action = AI.decide(s, 1, botLevel);
+    if (action) doAction(1, action);
   });
+}
+
+function startCpu(level, rules) {
+  isHost = true;
+  botMode = true;
+  botLevel = level;
+  roomRules = rules;
+  const name = `CPU（${AI.LEVELS[level]}）`;
+  $('opp-name').textContent = name;
+  $('score-opp-name').textContent = 'CPU';
+  state = newGame(Math.random, rules);
+  showTable();
+  broadcast();
 }
 
 function send(action) {
@@ -215,12 +234,17 @@ function sizeTable() {
   const t = $('table');
   const narrow = window.innerWidth <= 820;
   let w;
-  if (narrow) w = Math.min((window.innerWidth - 24 - 22 - 8) / 6.95, 60);
+  if (narrow) {
+    // 縦: 見出し・相手・場（3段）・自分の取り札・手札が、画面の高さにちょうど収まる札の大きさ
+    const byHeight = (window.innerHeight - 246) / 5.6 / 1.6875;
+    const byWidth = (window.innerWidth - 40) / 6.9;
+    w = Math.min(byHeight, byWidth, 64);
+  }
   else {
     const avail = t.clientWidth - 44 - 254 - 46;
     w = Math.min(avail / 11.95, (window.innerHeight - 360) / 7.95);
   }
-  w = Math.max(narrow ? 34 : 44, Math.min(84, w));
+  w = Math.max(narrow ? 28 : 44, Math.min(84, w));
   t.style.setProperty('--cw', `${Math.floor(w)}px`);
 }
 window.addEventListener('resize', () => {
@@ -266,20 +290,28 @@ function matchesIn(field, id) {
   return field.filter((f) => CARDS[f].month === CARDS[id].month);
 }
 
+// スマホ: 1回目のタップで手札を持ち上げて合う札を光らせ、もう一度タップ（またはダブルタップ）で出す
+let armed = null;
+
 function refreshMarks(hoverId = null) {
   const v = view;
   if (!v || board.busy) return;
   const canPlay = isMyTurn(v) && v.phase === 'play' && !sending;
   const choosingDraw = isMyTurn(v) && v.phase === 'chooseDraw' && !sending;
+  if (!canPlay || (armed != null && !v.hand.includes(armed))) armed = null;
   let targets = [];
   if (selected != null) targets = matchesIn(v.field, selected);
   else if (choosingDraw) targets = v.drawMatches;
-  const glow = hoverId != null && canPlay && selected == null ? matchesIn(v.field, hoverId) : [];
-  board.decorate({ playable: canPlay ? v.hand : [], targets, selected, glow });
+  const focus = hoverId ?? armed;
+  const glow = focus != null && canPlay && selected == null ? matchesIn(v.field, focus) : [];
+  board.decorate({ playable: canPlay ? v.hand : [], targets, selected, glow, armed });
 
+  const armedMatches = armed != null ? matchesIn(v.field, armed).length : 0;
   $('hint').textContent =
     selected != null
       ? '重ねる札を場から選んでください。手札をもう一度押すと取り消せます。'
+      : armed != null
+        ? armedMatches ? `光っている札と重なります。もう一度タップで出します。` : '合う札がありません。もう一度タップで場に出します。'
       : choosingDraw
         ? 'めくった札を、どちらに重ねるか選んでください。'
         : canPlay
@@ -294,10 +326,17 @@ function onHover(id, on) {
   refreshMarks(on ? id : null);
 }
 
-function onCardClick(id) {
+function onCardClick(id, kind = 'mouse') {
   const v = view;
   if (!v || board.busy || sending) return;
   if (isMyTurn(v) && v.phase === 'play' && v.hand.includes(id)) {
+    // 指で触ったときは、1回目は「選ぶ」だけ（2回目で出す）
+    if (kind === 'touch' && selected == null && armed !== id) {
+      armed = id;
+      refreshMarks();
+      return;
+    }
+    armed = null;
     if (selected === id) {
       selected = null;
       refreshMarks();
@@ -465,7 +504,19 @@ $('btn-copy').addEventListener('click', async () => {
 });
 
 fx.initFx();
-document.querySelectorAll('.rules-set input[data-rule]').forEach((el) => el.addEventListener('change', syncRulesSummary));
+// スマホ: 記録を開く・閉じる
+$('btn-log').addEventListener('click', () => {
+  const open = $('table').querySelector('.log-panel').classList.toggle('open');
+  $('btn-log').setAttribute('aria-expanded', String(open));
+});
+// 札以外のところをタップしたら、選んでいた手札をおろす
+document.addEventListener('pointerdown', (ev) => {
+  if (armed != null && !ev.target.closest('.c')) {
+    armed = null;
+    refreshMarks();
+  }
+});
+document.querySelectorAll('.rules-set input').forEach((el) => el.addEventListener('change', syncRulesSummary));
 preloadCards();
 buildFan();
 
@@ -528,12 +579,17 @@ if (labMode) buildLab();
 
 // 招待リンク（#コード）から開いた場合は自動で参加
 const hashCode = location.hash.slice(1);
-if (botMode) {
-  isHost = true;
+$('btn-cpu').addEventListener('click', () => {
+  const level = (document.querySelector('input[name="cpu-level"]:checked') || {}).value || 'normal';
+  startCpu(level, chosenRules());
+});
+
+// 確認用: ?cpu=strong&rules=teshi,twelve&deal=big のように URL でも始められる（?lab は演出の試験台つき）
+if (params.has('cpu') || labMode) {
   const fromUrl = Object.fromEntries((params.get('rules') || '').split(',').filter(Boolean).map((k) => [k, true]));
-  state = newGame(Math.random, fromUrl);
-  showTable();
-  broadcast();
+  if (params.get('deal')) fromUrl.dealMode = params.get('deal');
+  const lv = params.get('cpu');
+  startCpu(AI.LEVELS[lv] ? lv : 'normal', normRules(fromUrl));
 } else if (hashCode) {
   $('join-code').value = hashCode;
   joinRoom(hashCode);
