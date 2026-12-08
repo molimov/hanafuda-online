@@ -3,7 +3,7 @@
 //   パチン（札を打つ）・めくり・取り札へ滑る音・配る音
 //   光札の着地のきらめき・タネの鈴・短冊のはためき
 //   役の音: 拍子木・琴・風鈴と盃・寺の鐘・太鼓（役の格に合わせて重ねる）
-//   読み上げ: 役名・「こいこい」「勝負」と掛け声「よっ」「でた」「お見事」（VOICEVOX:青山龍星）
+//   読み上げ: 役名・「こいこい」「あがり」と掛け声「よっ」「でた」「お見事」（VOICEVOX:青山龍星）
 //   盛り上げ: 声に会場の残響、5文からシンバル、7文から観客のどよめき
 //
 // ブラウザは最初の操作（クリックなど）まで音を出せないので、操作のたびに unlock() する。
@@ -195,7 +195,7 @@ const VOICE = {
   五光: 'goko', 四光: 'shiko', 雨四光: 'ameshiko', 三光: 'sanko', 花見で一杯: 'hanami', 月見で一杯: 'tsukimi',
   猪鹿蝶: 'inoshikacho', 赤短: 'akatan', 青短: 'aotan', '赤短・青短の重複': 'akaao', タネ: 'tane', タン: 'tan', カス: 'kasu',
   手四: 'teshi', くっつき: 'kuttsuki',
-  こいこい: 'koikoi', 勝負: 'shoubu', よっ: 'yo', でた: 'deta', お見事: 'omigoto',
+  こいこい: 'koikoi', あがり: 'agari', よっ: 'yo', でた: 'deta', お見事: 'omigoto',
 };
 const voiceBufs = new Map();
 // 音声ファイル（sounds/voice/*.m4a）。作り直すときは hanafuda_design/make_voices.py
@@ -284,14 +284,14 @@ export function koikoi() {
   say(['こいこい'], { delay: 0.28 });
 }
 
-// 勝負（上がり）を選んだとき
-export function shoubu() {
+// あがりを選んだとき
+export function agari() {
   if (!ready()) return;
   const t = ctx.currentTime;
   taiko(t, { peak: 1.0, low: 60 });
   hyoshigi(t + 0.02, { peak: 0.8 });
   crash(t + 0.05, { peak: 0.2, decay: 1.4 });
-  say(['勝負'], { delay: 0.12 });
+  say(['あがり'], { delay: 0.12 });
 }
 
 // 役の音（名前と点数で選ぶ。いくつか同時にできたら一番格の高いものを鳴らす）

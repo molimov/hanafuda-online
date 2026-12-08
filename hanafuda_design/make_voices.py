@@ -2,6 +2,7 @@
 
 使い方: VOICEVOX を起動しておき（エンジンが http://localhost:50021 で動く）、
     python3 make_voices.py            # ../sounds/voice/ に書き出す
+    python3 make_voices.py agari      # 名前を指定すると、その音声だけ作り直す
 
 クレジット: 「VOICEVOX:青山龍星」（サイトと README に表記。外すことはできない）
 利用規約: https://voicevox.hiroshiba.jp/term/ ・ https://www.virvoxproject.com/voicevoxの利用規約
@@ -25,7 +26,7 @@ OUT = Path(__file__).resolve().parent.parent / 'sounds' / 'voice'
 PHRASES = [
     # 掛け声
     ('koikoi', 'こいこい！', '熱血', 1.12, 1.35, 0.03),
-    ('shoubu', 'しょうぶ！', '熱血', 1.1, 1.3, 0.02),
+    ('agari', 'あがり！', '熱血', 1.1, 1.3, 0.02),
     ('yo', 'よっ！', '熱血', 1.1, 1.35, 0.04),
     ('deta', 'でた！', '熱血', 1.12, 1.4, 0.04),
     ('omigoto', 'おみごと！', '熱血', 1.1, 1.35, 0.03),
@@ -74,7 +75,10 @@ def main():
     print(f'VOICEVOX {version} / {SPEAKER}: {", ".join(styles)}')
     OUT.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp())
+    only = set(sys.argv[1:])
     for name, kana, style, speed, intonation, pitch in PHRASES:
+        if only and name not in only:
+            continue
         sid = styles.get(style, styles.get('ノーマル'))
         q = post(f'/audio_query?text={urllib.parse.quote(kana)}&speaker={sid}')
         q.update(speedScale=speed, intonationScale=intonation, pitchScale=pitch, volumeScale=2.3,

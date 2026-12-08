@@ -13,7 +13,7 @@ export const wait = (ms) =>
   document.hidden ? Promise.resolve() : new Promise((r) => setTimeout(r, reduceMotion ? Math.min(ms, 80) : ms));
 
 const TYPES = ['hikari', 'tane', 'tan', 'kasu'];
-const CAP_FRACTIONS = [0.18, 0.25, 0.25, 0.32]; // 光・種・短・カス の横幅の割合（CSSの列幅と一致）
+const CAP_FRACTIONS = [0.18, 0.25, 0.25, 0.32]; // 光・タネ・短冊・カス の横幅の割合（CSSの列幅と一致）
 
 function modelFrom(v) {
   return {
@@ -134,7 +134,7 @@ export class Board {
       this.render({ flying: e.cards });
       await wait(T.collect + 200);
     } else if (e.t === 'stop') {
-      this.hooks.sound('shoubu');
+      this.hooks.sound('agari');
       await wait(700);
     } else if (e.t === 'koikoi') {
       this.hooks.sound('koikoi');
@@ -147,7 +147,7 @@ export class Board {
     await wait(T.move * 0.72);
     const type = CARDS[id].type;
     this.hooks.land(id, this.els.get(String(id)));
-    // 光札・タネは演出を少し見せてから次へ
+    // 光・タネは演出を少し見せてから次へ
     const linger = { hikari: 650, tane: 250, tan: 200, kasu: 0 }[type] || 0;
     await wait(T.move * 0.28 + T.pause + linger);
   }
@@ -211,10 +211,12 @@ export class Board {
   fieldCenter(slot, maxSlot) {
     const r = this.rect(this.zones.field);
     const { W, H } = this.size();
-    const rows = window.innerWidth <= 820 ? 3 : 2;
-    const cols = Math.max(rows === 3 ? 5 : 8, Math.ceil((maxSlot + 1) / rows));
-    const gx = W * 0.18;
-    const gy = H * 0.14;
+    // 公式と同じく、スマホでもパソコンでも横並び 2 行（8 列）
+    const rows = 2;
+    const cols = Math.max(8, Math.ceil((maxSlot + 1) / rows));
+    const narrow = window.innerWidth <= 820;
+    const gx = W * (narrow ? 0.08 : 0.18); // スマホは 8 列を横に収めるため札の間を詰める
+    const gy = H * (narrow ? 0.1 : 0.14);
     const fit = Math.min(1, r.w / (cols * W + (cols - 1) * gx), r.h / (rows * H + (rows - 1) * gy));
     const w = W * fit;
     const gap = gx * fit;
@@ -285,7 +287,7 @@ export class Board {
     // 相手の手札（裏向き）
     for (let i = 0; i < m.opp; i++) add(`ob${i}`, null, this.oppHandCenter(i, m.opp), { down: true, z: 60 + i });
 
-    // 取り札（光・種・短・カスに分けて重ねる）
+    // 取り札（光・タネ・短冊・カスに分けて重ねる）
     const caps = [
       { p: m.me, zone: this.zones.myCap },
       { p: 1 - m.me, zone: this.zones.oppCap },

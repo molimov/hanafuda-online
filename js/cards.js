@@ -1,5 +1,5 @@
 // 花札48枚の定義
-// type: 'hikari'(光) | 'tane'(種) | 'tan'(短冊) | 'kasu'(カス)
+// type: 'hikari'(光) | 'tane'(タネ) | 'tan'(短冊) | 'kasu'(カス)
 // tag: 役判定用の特別な札の識別子
 
 export const MONTHS = [
@@ -36,4 +36,4 @@ const DEFS = [
 
 export const CARDS = DEFS.map(([month, type, name, tag], id) => ({ id, month, type, name, tag: tag || null }));
 
-export const TYPE_LABEL = { hikari: '光', tane: '種', tan: '短', kasu: 'カス' };
+export const TYPE_LABEL = { hikari: '光', tane: 'タネ', tan: '短冊', kasu: 'カス' };

@@ -5,6 +5,8 @@ import * as AI from './ai.js';
 import { Board, wait } from './board.js';
 import * as fx from './fx.js';
 import * as sound from './sound.js';
+import { maybePlayIntro, playIntro } from './intro.js';
+import { initSocial, receiveSocial, resetSocial, sendStamp } from './social.js';
 
 const $ = (id) => document.getElementById(id);
 const PREFIX = 'hanafuda-koikoi-';
@@ -45,52 +47,191 @@ function randomCode() {
 
 let roomRules = normRules();
 
+// ----- 再接続 -----
+// ・ゲストは端末ごとの合言葉（token）を覚えておき、つなぐたびに送る。ホストは同じ合言葉なら古い接続と入れ替える
+//   （ゲストが読み込み直したのに、ホスト側が古い接続を「まだ生きている」と思って断る、を防ぐ）。
+// ・両者 2.5 秒ごとに合図（ping）を送り、8 秒届かなければ切れたとみなす。
+// ・ゲストは切れたら自動でつなぎ直す。ホストは一手ごとに状態を保存し、読み込み直したらロビーの「前回の部屋に戻る」で
+//   同じ部屋コードを開き直す（コードがまだ前の接続に使われているあいだは、少し待ってやり直す）。
+const HOST_SAVE = 'hf_host_room';
+const GUEST_TOKEN = 'hf_guest_token';
+const PING_MS = 2500;
+const DEAD_MS = 8000;
+let guestToken = null; // ホスト: この部屋のゲストの合言葉
+let lastSeen = 0; // 相手から最後に何か届いた時刻
+let pingTimer = null;
+let roomCode = '';
+let joinedOnce = false; // ゲスト: 一度でも入れたか（入れたあとは、つながらなくても諦めずにやり直す）
+let retryTimer = null;
+
+function myToken() {
+  let tk = '';
+  try { tk = localStorage.getItem(GUEST_TOKEN) || ''; } catch (_) { /* 保存できない環境 */ }
+  if (!tk) {
+    tk = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    try { localStorage.setItem(GUEST_TOKEN, tk); } catch (_) { /* そのまま使う */ }
+  }
+  return tk;
+}
+
+function startPing(onDead) {
+  clearInterval(pingTimer);
+  lastSeen = Date.now();
+  pingTimer = setInterval(() => {
+    if (conn && conn.open) conn.send({ type: 'ping' });
+    if (Date.now() - lastSeen > DEAD_MS) onDead();
+  }, PING_MS);
+}
+
+function saveHost() {
+  if (!isHost || botMode || !state) return;
+  const { rng, ...rest } = state;
+  try {
+    localStorage.setItem(HOST_SAVE, JSON.stringify({ code: roomCode, rules: roomRules, guestToken, state: rest, t: Date.now() }));
+  } catch (_) { /* 保存できなくても遊べる */ }
+}
+
+function loadHostSave() {
+  try {
+    const s = JSON.parse(localStorage.getItem(HOST_SAVE) || 'null');
+    if (s && s.state && Date.now() - s.t < 3 * 60 * 60 * 1000 && s.state.phase !== 'gameEnd') return s;
+  } catch (_) { /* 壊れていれば無視 */ }
+  return null;
+}
+
 function createRoom() {
+  resetSocial();
   isHost = true;
   roomRules = chosenRules();
+  state = null;
+  guestToken = null;
+  openHost(randomCode(), false);
+}
+
+function resumeRoom(saved) {
+  isHost = true;
+  roomRules = normRules(saved.rules);
+  state = { ...saved.state, rng: Math.random };
+  guestToken = saved.guestToken;
+  openHost(saved.code, true);
+}
+
+function openHost(code, resuming, attempt = 0) {
+  roomCode = code;
   $('wait-rules').textContent = `ルール: ${rulesText(roomRules)}`;
-  const code = randomCode();
-  peer = new Peer(PREFIX + code);
-  lobbyMsg('');
+  lobbyMsg(resuming ? '前回の部屋を開き直しています…' : '');
   $('btn-create').disabled = true;
+  if (peer) peer.destroy();
+  peer = new Peer(PREFIX + code);
   peer.on('open', () => {
     $('invite-url').value = `${location.origin}${location.pathname}#${code}`;
     $('room-code').textContent = code;
     $('lobby-start').hidden = true;
     $('lobby-wait').hidden = false;
+    lobbyMsg(resuming ? '相手がつなぎ直すのを待っています（相手の画面は自動でつなぎ直します）' : '');
+    if (resuming && state) showTable(), receive(viewFor(state, 0));
   });
   peer.on('connection', (c) => {
-    if (conn && conn.open) {
-      c.on('open', () => {
-        c.send({ type: 'full' });
-        setTimeout(() => c.close(), 500);
-      });
+    c.on('data', (msg) => {
+      if (msg.type === 'hello') return acceptGuest(c, msg.token);
+      if (c !== conn) return;
+      lastSeen = Date.now();
+      if (msg.type === 'action') doAction(1, msg.action);
+      else if (msg.type === 'stamp' || msg.type === 'chat') receiveSocial(msg);
+    });
+  });
+  // 通信の仲介サーバーとの接続が切れたら、つなぎ直す（対局中の相手との接続はそのまま）
+  peer.on('disconnected', () => { if (!peer.destroyed) peer.reconnect(); });
+  peer.on('error', (err) => {
+    // 前の接続がまだ部屋コードを持っている: 少し待って開き直す
+    if (err.type === 'unavailable-id' && resuming && attempt < 20) {
+      lobbyMsg(`前回の部屋を開き直しています…（${attempt + 1}）`);
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => openHost(code, true, attempt + 1), 3000);
       return;
     }
-    conn = c;
-    conn.on('open', () => {
-      if (!state) state = newGame(Math.random, roomRules);
-      showTable();
-      broadcast();
-    });
-    conn.on('data', (msg) => msg.type === 'action' && doAction(1, msg.action));
-    conn.on('close', () => toast('相手との接続が切れました'));
+    onPeerError(err);
   });
-  peer.on('error', onPeerError);
+}
+
+function acceptGuest(c, token) {
+  const alive = conn && conn.open && Date.now() - lastSeen < DEAD_MS;
+  // 別の人が入ろうとしていて、今のゲストが生きているなら断る
+  if (guestToken && token !== guestToken && alive) {
+    c.send({ type: 'full' });
+    setTimeout(() => c.close(), 500);
+    return;
+  }
+  if (conn && conn !== c) {
+    try { conn.close(); } catch (_) { /* もう閉じている */ }
+  }
+  const back = Boolean(guestToken) && state != null;
+  guestToken = token;
+  conn = c;
+  c.on('close', () => { if (conn === c) toast('相手との接続が切れました。戻ってくるのを待っています'); });
+  if (!state) state = newGame(Math.random, roomRules);
+  showTable();
+  broadcast();
+  if (back) toast('相手が戻ってきました');
+  startPing(() => {
+    if (conn === c && c.open) {
+      try { c.close(); } catch (_) { /* もう閉じている */ }
+      toast('相手との接続が切れました。戻ってくるのを待っています');
+    }
+  });
 }
 
 function joinRoom(code) {
+  resetSocial();
   isHost = false;
   code = code.trim().toUpperCase();
   if (!code) return;
+  roomCode = code;
   lobbyMsg('接続しています…');
+  if (peer) peer.destroy();
   peer = new Peer();
-  peer.on('open', () => {
-    conn = peer.connect(PREFIX + code, { reliable: true });
-    conn.on('data', onGuestData);
-    conn.on('close', () => toast('相手との接続が切れました'));
+  peer.on('open', () => connectToHost());
+  peer.on('disconnected', () => { if (!peer.destroyed) peer.reconnect(); });
+  peer.on('error', (err) => {
+    // 一度入れた部屋なら、ホストが読み込み直しているだけかもしれないので、待ってやり直す
+    if (joinedOnce && (err.type === 'peer-unavailable' || err.type === 'network' || err.type === 'server-error')) {
+      scheduleRejoin();
+      return;
+    }
+    onPeerError(err);
   });
-  peer.on('error', onPeerError);
+}
+
+function connectToHost() {
+  const c = peer.connect(PREFIX + roomCode, { reliable: true });
+  conn = c;
+  c.on('open', () => {
+    c.send({ type: 'hello', token: myToken() });
+    startPing(() => {
+      if (conn === c) {
+        try { c.close(); } catch (_) { /* もう閉じている */ }
+        scheduleRejoin();
+      }
+    });
+  });
+  c.on('data', (msg) => {
+    if (conn !== c) return;
+    lastSeen = Date.now();
+    onGuestData(msg);
+  });
+  c.on('close', () => { if (conn === c && joinedOnce) scheduleRejoin(); else if (conn === c) toast('相手との接続が切れました'); });
+}
+
+function scheduleRejoin() {
+  clearInterval(pingTimer);
+  if (retryTimer) return;
+  toast('接続が切れました。つなぎ直しています…');
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (!peer || peer.destroyed) return joinRoom(roomCode);
+    if (peer.disconnected) peer.reconnect();
+    connectToHost();
+  }, 2000);
 }
 
 function onPeerError(err) {
@@ -107,12 +248,17 @@ function onPeerError(err) {
 
 function onGuestData(msg) {
   if (msg.type === 'state') {
+    if (!joinedOnce) joinedOnce = true;
+    else if (retryTimer == null && $('table').hidden === false) { /* つながったまま */ }
     showTable();
     receive(msg.view);
   } else if (msg.type === 'error') {
     sending = false;
     toast(msg.message);
+  } else if (msg.type === 'timeout') {
+    toast('時間切れ。自動で打ちました');
   } else if (msg.type === 'full') lobbyMsg('この部屋はすでに二人そろっています。');
+  else if (msg.type === 'stamp' || msg.type === 'chat') receiveSocial(msg);
 }
 
 function doAction(p, action) {
@@ -128,9 +274,56 @@ function doAction(p, action) {
   broadcast();
 }
 
+// ----- 持ち時間（オンライン対戦: 1 手 30 秒。過ぎたら、その人の代わりに「普通」の CPU の考えで打つ） -----
+// 相手が席を外した・接続が切れたままでも、対局が止まらないようにする。
+// 札の動き（数秒）を見ている間に時間が減らないよう、少し猶予を足してから数え始める。
+const TURN_MS = 30000;
+const TURN_GRACE = 3500;
+let turnDeadline = 0; // ホスト: この時刻までに打つ
+let turnSeq = -1;
+let turnTimer = null;
+let localDeadline = 0; // 画面の残り時間表示用（自分の時計）
+
+function online() {
+  return !botMode && (isHost ? Boolean(guestToken) : true);
+}
+
+function armTurnTimer() {
+  clearTimeout(turnTimer);
+  const waiting = state && ['play', 'chooseDraw', 'koikoi'].includes(state.phase);
+  if (!isHost || !online() || !waiting) {
+    turnDeadline = 0;
+    return;
+  }
+  if (state.seq !== turnSeq) {
+    turnSeq = state.seq;
+    turnDeadline = Date.now() + TURN_MS + TURN_GRACE;
+  }
+  turnTimer = setTimeout(onTurnTimeout, Math.max(0, turnDeadline - Date.now()));
+}
+
+function onTurnTimeout() {
+  if (!state || state.seq !== turnSeq) return;
+  const p = state.turn;
+  // こいこいの判断は、席にいない人の代わりなので安全に「あがり」
+  const action = state.phase === 'koikoi' ? { type: 'stop' } : AI.decide(state, p, 'normal');
+  if (!action) return;
+  const who = p === 0 ? 'ホスト' : 'ゲスト';
+  state.log.push(`${who}: 時間切れ（自動で打ちました）`);
+  doAction(p, action);
+  toast(p === 0 ? '時間切れ。自動で打ちました' : '相手の時間切れ。自動で打ちました');
+  if (conn && conn.open && p === 1) conn.send({ type: 'timeout' });
+}
+
+function withClock(v) {
+  return turnDeadline ? { ...v, timeLeft: Math.max(0, turnDeadline - Date.now()) } : v;
+}
+
 function broadcast() {
-  receive(viewFor(state, 0));
-  if (conn && conn.open) conn.send({ type: 'state', view: viewFor(state, 1) });
+  armTurnTimer();
+  receive(withClock(viewFor(state, 0)));
+  if (conn && conn.open) conn.send({ type: 'state', view: withClock(viewFor(state, 1)) });
+  saveHost();
   if (botMode) scheduleBot();
 }
 
@@ -139,12 +332,23 @@ function broadcast() {
 // あなたがホスト（親から）、CPU は相手側（プレイヤー1）。CPU は js/ai.js の考えで打つ。
 const params = new URLSearchParams(location.search);
 const labMode = params.has('lab');
+let cpuReactSeq = -1;
 let botMode = false;
 let botLevel = 'normal';
 let botBusy = false;
 
 function scheduleBot() {
   const s = state;
+  if (s.phase === 'gameEnd' && s.rematch && s.rematch[0] && !s.rematch[1]) {
+    setTimeout(() => { if (state === s && s.phase === 'gameEnd') doAction(1, { type: 'next' }); }, 900);
+    return;
+  }
+  if ((s.phase === 'roundEnd' || s.phase === 'gameEnd') && s.result && s.seq !== cpuReactSeq) {
+    cpuReactSeq = s.seq;
+    const r = s.result;
+    const pick = r.winner === 1 ? (Math.random() < 0.7 ? 'yo' : null) : r.winner === 0 ? (Math.random() < 0.6 ? (r.points >= 7 ? 'omigoto' : 'shimatta') : null) : null;
+    if (pick) setTimeout(() => receiveSocial({ type: 'stamp', id: pick }), 1800);
+  }
   if (botBusy || s.turn !== 1 || !['play', 'chooseDraw', 'koikoi'].includes(s.phase)) return;
   botBusy = true;
   const seq = s.seq;
@@ -157,6 +361,7 @@ function scheduleBot() {
 }
 
 function startCpu(level, rules) {
+  resetSocial();
   isHost = true;
   botMode = true;
   botLevel = level;
@@ -222,6 +427,7 @@ async function onYaku(list, who) {
 
 function receive(v) {
   sending = false;
+  localDeadline = v.timeLeft != null ? Date.now() + v.timeLeft : 0;
   // 新しい手が届いたら、前の状態のダイアログは閉じる（必要なら再生後にまた開く）
   if (!view || v.phase !== view.phase || v.round !== view.round) $('modal').hidden = true;
   sizeTable();
@@ -311,7 +517,7 @@ function refreshMarks(hoverId = null) {
     selected != null
       ? '重ねる札を場から選んでください。手札をもう一度押すと取り消せます。'
       : armed != null
-        ? armedMatches ? `光っている札と重なります。もう一度タップで出します。` : '合う札がありません。もう一度タップで場に出します。'
+        ? armedMatches ? `光っている場の札をタップすると重ねて出します（手札をもう一度タップでも出せます）。` : '合う札がありません。もう一度タップで場に出します。'
       : choosingDraw
         ? 'めくった札を、どちらに重ねるか選んでください。'
         : canPlay
@@ -354,6 +560,16 @@ function onCardClick(id, kind = 'mouse') {
   if (selected != null && matchesIn(v.field, selected).includes(id)) {
     send({ type: 'play', cardId: selected, targetId: id });
     return;
+  }
+  // 手札を 1 回タップして選んだあと、光っている場の札をタップしたら、そのまま出して重ねる
+  if (armed != null && isMyTurn(v) && v.phase === 'play') {
+    const m = matchesIn(v.field, armed);
+    if (m.includes(id)) {
+      const cardId = armed;
+      armed = null;
+      send(m.length === 2 ? { type: 'play', cardId, targetId: id } : { type: 'play', cardId });
+      return;
+    }
   }
   if (v.phase === 'chooseDraw' && isMyTurn(v) && v.drawMatches.includes(id)) {
     send({ type: 'drawTarget', targetId: id });
@@ -402,13 +618,13 @@ function renderModal(v) {
     const base = total(v.yaku[me]);
     const { pts, why } = scoring(base, v.koikoi[1 - me]);
     $('modal-eyebrow').textContent = '役ができました';
-    $('modal-title').textContent = '勝負か、こいこいか';
+    $('modal-title').textContent = 'こいこいか、あがりか';
     $('modal-body').innerHTML =
       yakuList(v.yaku[me]) +
       `<p class="total"><strong>${pts}</strong><span>文</span></p>` +
       (why ? `<p class="note">${base}文 → ${why}</p>` : '') +
       `<p class="note">こいこいすると続けて役を伸ばせます。ただし相手が先に上がると、相手の得点が倍になります。</p>`;
-    first = button('勝負する', 'btn-shu', () => send({ type: 'stop' }));
+    first = button('あがり', 'btn-shu', () => send({ type: 'stop' }));
     button('こいこい', 'btn-line', () => send({ type: 'koikoi' }));
   } else if (v.phase === 'roundEnd' || v.phase === 'gameEnd') {
     const r = v.result;
@@ -437,16 +653,29 @@ function renderModal(v) {
       const b = v.scores[1 - me];
       body += `<p class="final">${a > b ? 'あなたの勝ち' : a < b ? '相手の勝ち' : '引き分け'}　${a}文 対 ${b}文</p>`;
     }
-    $('modal-body').innerHTML = body;
-    first = button(v.phase === 'gameEnd' ? 'もう一度遊ぶ' : '次の局へ', 'btn-shu', () => send({ type: 'next' }));
+    if (v.phase === 'gameEnd') {
+      // 再戦は両者が「再戦する」を押したときだけ始まる
+      const mine = v.rematch && v.rematch[me];
+      const theirs = v.rematch && v.rematch[1 - me];
+      if (theirs && !mine) body += '<p class="rematch-note want">相手が再戦を希望しています</p>';
+      if (mine) body += `<p class="rematch-note">${botMode ? '' : '相手の返事を待っています…'}</p>`;
+      $('modal-body').innerHTML = body;
+      first = button(mine ? '再戦を希望しました' : theirs ? '再戦する（相手も希望）' : '再戦する', 'btn-shu', () => send({ type: 'next' }));
+      if (mine) first.disabled = true;
+    } else {
+      $('modal-body').innerHTML = body;
+      first = button('次の局へ', 'btn-shu', () => send({ type: 'next' }));
+    }
   } else if (v.phase === 'koikoi') {
     $('modal-eyebrow').textContent = '相手に役ができました';
     $('modal-title').textContent = '相手が考えています';
-    $('modal-body').innerHTML = `${yakuList(v.yaku[1 - me])}<p class="note">勝負するか、こいこいで続けるかを選んでいます。</p>`;
+    $('modal-body').innerHTML = `${yakuList(v.yaku[1 - me])}<p class="note">あがるか、こいこいで続けるかを選んでいます。</p>`;
   } else {
     $('modal').hidden = true;
     return;
   }
+  // こいこいか、あがりかを選ぶ間は、卓（手札・場・取り札）が透けて見えるようにする
+  $('modal').classList.toggle('peek', v.phase === 'koikoi');
   $('modal').hidden = false;
   if (first) first.focus({ preventScroll: true });
 }
@@ -491,6 +720,31 @@ function buildFan() {
   });
   requestAnimationFrame(() => requestAnimationFrame(() => fan.classList.add('open')));
 }
+
+const CPU_REPLY = { yoroshiku: 'yoroshiku', omigoto: 'arigato', yo: 'omigoto', deta: 'shimatta', koi: 'koi', arigato: 'yoroshiku', mouikkai: 'mouikkai', maitta: 'arigato' };
+initSocial({
+  oppName: () => (botMode ? 'CPU' : '相手'),
+  onSend: (msg) => {
+    if (botMode) {
+      if (msg.type === 'stamp' && CPU_REPLY[msg.id] && Math.random() < 0.7) setTimeout(() => receiveSocial({ type: 'stamp', id: CPU_REPLY[msg.id] }), 900 + Math.random() * 700);
+      return;
+    }
+    if (conn && conn.open) conn.send(msg);
+  },
+});
+
+// 持ち時間の表示（自分の番は 10 秒を切ると朱に）
+setInterval(() => {
+  const el = $('turn-clock');
+  if (!el) return;
+  const v = view;
+  const waiting = v && localDeadline && ['play', 'chooseDraw', 'koikoi'].includes(v.phase);
+  if (!waiting) { el.hidden = true; return; }
+  const secs = Math.max(0, Math.min(30, Math.ceil((localDeadline - Date.now() - TURN_GRACE) / 1000)));
+  el.hidden = false;
+  el.textContent = `残り ${secs} 秒`;
+  el.classList.toggle('hurry', secs <= 10 && isMyTurn(v));
+}, 250);
 
 $('btn-create').addEventListener('click', createRoom);
 $('join-form').addEventListener('submit', (e) => {
@@ -552,18 +806,18 @@ function buildLab() {
     b.onclick = fn;
     panel.querySelector(`[data-g="${g}"]`).appendChild(b);
   };
-  [['光札', 'hikari'], ['タネ', 'tane'], ['短冊', 'tan'], ['青短', 'tan-blue'], ['カス', 'kasu']].forEach(([label, type]) => add('land', label, () => {
+  [['光', 'hikari'], ['タネ', 'tane'], ['短冊', 'tan'], ['青短', 'tan-blue'], ['カス', 'kasu']].forEach(([label, type]) => add('land', label, () => {
     const card = sample(type);
     sound.pachin(card.type === 'hikari' ? 1.35 : 1);
     sound.landExtra(card.type);
     fx.land(fieldEl(), card);
   }));
   yakuList.forEach(([name, pts]) => add('yaku', `${name} ${pts}`, () => onYaku([{ name, points: pts }], 'あなた')));
-  [['パチン', () => sound.pachin()], ['めくり', sound.flip], ['取る', sound.swish], ['配る', sound.deal], ['こいこい', sound.koikoi], ['勝負', sound.shoubu]].forEach(([l, f]) => add('sound', l, f));
+  [['パチン', () => sound.pachin()], ['めくり', sound.flip], ['取る', sound.swish], ['配る', sound.deal], ['こいこい', sound.koikoi], ['あがり', sound.agari]].forEach(([l, f]) => add('sound', l, f));
   panel.querySelector('.lab-toggle').onclick = () => panel.classList.toggle('closed');
   document.body.appendChild(panel);
 
-  // ?lab&fire=光札 / ?lab&fire=五光 のように、読み込み後に自動で出す（確認・共有用）
+  // ?lab&fire=光 / ?lab&fire=五光 のように、読み込み後に自動で出す（確認・共有用）
   const fire = params.get('fire');
   if (fire) {
     const go = () => {
@@ -593,7 +847,19 @@ if (params.has('cpu') || labMode) {
 } else if (hashCode) {
   $('join-code').value = hashCode;
   joinRoom(hashCode);
+} else {
+  // 初めて開いたときだけオープニング映像（招待リンクで来た人は、すぐ参加できるよう流さない）
+  maybePlayIntro();
+  // 部屋をつくった人が読み込み直した: 対局の続きに戻れるようにする
+  const saved = loadHostSave();
+  if (saved) {
+    const b = $('btn-resume');
+    b.hidden = false;
+    b.textContent = `前回の部屋に戻る（${saved.code}・第${KANJI[saved.state.round] || ''}局）`;
+    b.addEventListener('click', () => { b.hidden = true; resumeRoom(saved); });
+  }
 }
+$('btn-intro').addEventListener('click', playIntro);
 
 // 招待リンクを開き直した（#以降だけ変わった）場合は読み込み直して参加し直す
 window.addEventListener('hashchange', () => location.reload());

@@ -242,6 +242,15 @@ function run(s, p, action) {
     }
     case 'next': {
       if (s.phase === 'gameEnd') {
+        // 再戦は両者が希望したときだけ。片方だけなら希望を記録して待つ
+        s.rematch = s.rematch || [false, false];
+        if (s.rematch[p]) return;
+        s.rematch[p] = true;
+        if (!s.rematch[other(p)]) {
+          s.log.push(`${playerName(p)}: 再戦を希望`);
+          return;
+        }
+        s.rematch = [false, false];
         s.scores = [0, 0];
         s.round = 0;
         s.oya = 0; // 新しいゲームは部屋を作った人が親
@@ -284,7 +293,7 @@ function collect(s, p) {
   const pts = yakuPoints(s.captured[p], s.rules);
   if (pts > s.lastYakuPoints[p]) {
     // 新しい役ができた（または役が伸びた）
-    if (s.hands[p].length === 0) return finishRound(s, p); // 手札が無ければ自動で勝負
+    if (s.hands[p].length === 0) return finishRound(s, p); // 手札が無ければ自動であがり
     s.phase = 'koikoi';
     return;
   }
@@ -318,7 +327,7 @@ function finishRound(s, p) {
   s.scores[p] += points;
   s.result = { winner: p, base, points, yaku, big, doubled };
   s.events.push({ t: 'stop', p });
-  s.log.push(`${playerName(p)}: 勝負！ ${points}文${big || doubled ? `（${base}文${big ? '×2' : ''}${doubled ? '×2' : ''}）` : ''}`);
+  s.log.push(`${playerName(p)}: あがり！ ${points}文${big || doubled ? `（${base}文${big ? '×2' : ''}${doubled ? '×2' : ''}）` : ''}`);
   s.phase = 'roundEnd';
   nextOyaOrEnd(s, p); // 上がった人が次の親
 }
@@ -349,8 +358,10 @@ export function computeYaku(ids, rules = DEFAULT_RULES) {
   if (sakeOk && has('tsuki') && has('sakazuki')) yaku.push({ name: '月見で一杯', points: 5 });
 
   const tane = count('tane');
-  if (has('inoshishi') && has('shika') && has('cho')) yaku.push({ name: '猪鹿蝶', points: 5 + (tane - 3) });
-  if (tane >= 5) yaku.push({ name: 'タネ', points: tane - 4 });
+  // 公式の役一覧どおり: 猪鹿蝶ができたらタネは数えない（猪鹿蝶の点にタネ 1 枚ごとの +1 が入っている）
+  const isc = has('inoshishi') && has('shika') && has('cho');
+  if (isc) yaku.push({ name: '猪鹿蝶', points: 5 + (tane - 3) });
+  else if (tane >= 5) yaku.push({ name: 'タネ', points: tane - 4 });
 
   const aka = cs.filter((c) => c.tag === 'akatan').length === 3;
   const ao = cs.filter((c) => c.tag === 'aotan').length === 3;
@@ -358,7 +369,8 @@ export function computeYaku(ids, rules = DEFAULT_RULES) {
   if (aka && ao) yaku.push({ name: '赤短・青短の重複', points: 10 + (tan - 6) });
   else if (aka) yaku.push({ name: '赤短', points: 5 + (tan - 3) });
   else if (ao) yaku.push({ name: '青短', points: 5 + (tan - 3) });
-  if (tan >= 5) yaku.push({ name: 'タン', points: tan - 4 });
+  // 赤短・青短ができたらタンは数えない（同じく短冊 1 枚ごとの +1 が入っている）
+  else if (tan >= 5) yaku.push({ name: 'タン', points: tan - 4 });
 
   const kasu = count('kasu') + (rules.kikuKasu && has('sakazuki') ? 1 : 0); // 菊に盃をカスにも数える
   if (kasu >= 10) yaku.push({ name: 'カス', points: kasu - 9 });
@@ -450,6 +462,7 @@ export function viewFor(s, p) {
     koikoi: s.koikoi,
     yaku: [computeYaku(s.captured[0], s.rules), computeYaku(s.captured[1], s.rules)],
     result: s.result,
+    rematch: s.rematch || [false, false],
     log: s.log.slice(-12),
   };
 }

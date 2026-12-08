@@ -6,9 +6,12 @@
   <title>花札こいこい — 友だちとオンライン対戦</title>
   <meta name="description" content="友だちとブラウザで遊べる花札こいこい。招待リンクを送るだけで、二人で三局。" />
   <meta name="theme-color" content="#121a2c" />
+  <link rel="icon" href="img/logo.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="img/apple-touch-icon.png" />
+  <link rel="preload" href="img/logo.svg" as="image" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho+B1:wght@400;600;800&family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho+B1:wght@400;600;800&family=Zen+Kaku+Gothic+New:wght@400;500;700&family=Archivo:wdth,wght@112,800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <script type="module" src="js/main.js"></script>
@@ -16,11 +19,13 @@
 <body>
   <!-- ロビー -->
   <main id="lobby" class="lobby">
+    <a class="brand" href="./" aria-label="SCRUM HANAFUDA"><img class="brand-mark" src="img/logo.svg" alt="" /><span class="brand-word">SCRUM<span>HANAFUDA</span></span></a>
     <div class="fan" id="fan" aria-hidden="true"></div>
     <h1 class="title"><span>花札</span><small>こいこい</small></h1>
     <p class="lede">友だちと、またはCPUと、こいこい勝負。</p>
 
     <div id="lobby-start" class="lobby-actions">
+      <button id="btn-resume" class="btn btn-line resume" type="button" hidden>前回の部屋に戻る</button>
       <button id="btn-create" class="btn btn-shu">部屋をつくる</button>
       <div class="cpu-row">
         <button id="btn-cpu" class="btn btn-line" type="button">CPUと対戦する</button>
@@ -62,7 +67,7 @@
       <p class="status"><span class="dot"></span>相手の参加を待っています</p>
     </div>
     <p id="lobby-msg" class="lobby-msg" role="status"></p>
-    <p class="credit">音声　VOICEVOX:青山龍星</p>
+    <p class="credit"><button id="btn-intro" class="link-btn" type="button">オープニングを見る</button>　音声　VOICEVOX:青山龍星　札の絵　<a href="https://commons.wikimedia.org/wiki/Category:SVG_Hanafuda_with_traditional_colors_(red_border)" target="_blank" rel="noopener">Louie Mantia</a>（<a href="https://creativecommons.org/licenses/by-sa/4.0/deed.ja" target="_blank" rel="noopener">CC BY-SA 4.0</a>・比率を合わせて描き出し）</p>
   </main>
 
   <!-- 対局 -->
@@ -75,7 +80,8 @@
         <strong id="score-opp">0</strong><span class="mon">文</span><span class="who" id="score-opp-name">相手</span>
       </div>
       <div class="head-right">
-        <button id="btn-log" class="log-btn" type="button" aria-expanded="false">記録</button>
+        <span id="turn-clock" class="turn-clock" hidden></span>
+        <button id="btn-log" class="log-btn" type="button" aria-expanded="false">チャット</button>
         <button id="btn-sound" class="sound-btn" type="button" aria-pressed="true" title="効果音のオン・オフ">音</button>
         <div id="turn" class="turn"></div>
       </div>
@@ -85,7 +91,7 @@
       <div class="side-label"><span id="opp-name">相手</span> <em id="opp-koikoi" class="koikoi" hidden>こいこい中</em></div>
       <div id="z-opp-hand" class="z z-opp-hand"></div>
       <div id="z-opp-cap" class="z z-cap">
-        <div class="cap-labels"><span data-type="hikari">光 <b class="n">0</b></span><span data-type="tane">種 <b class="n">0</b></span><span data-type="tan">短 <b class="n">0</b></span><span data-type="kasu">カス <b class="n">0</b></span></div>
+        <div class="cap-labels"><span data-type="hikari">光 <b class="n">0</b></span><span data-type="tane">タネ <b class="n">0</b></span><span data-type="tan">短冊 <b class="n">0</b></span><span data-type="kasu">カス <b class="n">0</b></span></div>
         <div class="cap-hints" aria-label="あと少しでできる役"><span data-hint="hikari"></span><span data-hint="tane"></span><span data-hint="tan"></span><span data-hint="kasu"></span></div>
       </div>
       <div id="opp-yaku" class="yaku-line"></div>
@@ -103,7 +109,7 @@
 
     <div class="me-row">
       <div id="z-my-cap" class="z z-cap">
-        <div class="cap-labels"><span data-type="hikari">光 <b class="n">0</b></span><span data-type="tane">種 <b class="n">0</b></span><span data-type="tan">短 <b class="n">0</b></span><span data-type="kasu">カス <b class="n">0</b></span></div>
+        <div class="cap-labels"><span data-type="hikari">光 <b class="n">0</b></span><span data-type="tane">タネ <b class="n">0</b></span><span data-type="tan">短冊 <b class="n">0</b></span><span data-type="kasu">カス <b class="n">0</b></span></div>
         <div class="cap-hints" aria-label="あと少しでできる役"><span data-hint="hikari"></span><span data-hint="tane"></span><span data-hint="tan"></span><span data-hint="kasu"></span></div>
       </div>
       <div id="my-yaku" class="yaku-line"></div>
@@ -116,7 +122,7 @@
       <h2>記録</h2>
       <p id="rules-info" class="rules-info"></p>
       <div id="log" class="log"></div>
-      <p class="credit">音声　VOICEVOX:青山龍星</p>
+      <p class="credit">音声　VOICEVOX:青山龍星　札の絵　Louie Mantia（CC BY-SA 4.0）</p>
     </aside>
 
     <div id="cards-layer" class="cards-layer"></div>

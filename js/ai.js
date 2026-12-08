@@ -6,7 +6,7 @@
 //   弱い: ほぼでたらめに出す。こいこいも気まぐれ。
 //   普通: 取れる札の値打ちと、役が近づく・できることを重く見て、一番よい手を選ぶ。こいこいは安全そうなときだけ。
 //   強い: 見えていない札を何十通りにも割り振って、局の終わりまで先読み（モンテカルロ）し、平均で一番得な手を選ぶ。
-//         こいこいか勝負かも同じように先読みして決める。
+//         こいこいか、あがりかも同じように先読みして決める。
 import { CARDS } from './cards.js';
 import { applyAction, fieldMatches, card, cardValue, yakuPoints, yakuHints, BIG_HAND } from './game.js';
 
@@ -186,7 +186,7 @@ function determinize(s, p, rng) {
   return c;
 }
 
-// 局が終わるまで、両者「普通」の考えで進める（役ができたらすぐ勝負）。p から見た点の差を返す。
+// 局が終わるまで、両者「普通」の考えで進める（役ができたらすぐあがる）。p から見た点の差を返す。
 function playout(c, p, rng, startScores) {
   let guard = 0;
   while (c.phase !== 'roundEnd' && c.phase !== 'gameEnd' && guard++ < 200) {
@@ -235,7 +235,7 @@ export function decide(s, p, level, rng = Math.random) {
     return greedyChoice(s, p, rng, 0.6);
   }
   // strong
-  // 札の出し方は「見込み＋危険」まで見て決め、こいこいか勝負かは先読みで決める
+  // 札の出し方は「見込み＋危険」まで見て決め、こいこいか、あがりかは先読みで決める
   if (s.phase === 'koikoi') return monteCarlo(s, p, rng, 220);
   return smartChoice(s, p);
 }

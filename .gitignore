@@ -2,3 +2,6 @@
 .claude/
 __pycache__/
 *.blend1
+
+# オープニング用のフォント（15MB）は Google Fonts から取り直せるので入れない（hanafuda_design/opening/SHOTS.md 参照）
+hanafuda_design/opening/fonts/*.ttf
