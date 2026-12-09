@@ -970,3 +970,101 @@ body.in-game .log-panel { border-left-color: #ffffff1c; }
   .chat-list { max-height: 22vh; }
 }
 @media (prefers-reduced-motion: reduce) { .bubble, .turn-clock.hurry { animation: none; } }
+
+/* ===== 接続の状態・再接続・退出 ===== */
+.join input { text-transform: none; letter-spacing: 0.08em; }
+.join-help { width: 100%; margin: -4px 0 0; font-size: 12px; line-height: 1.6; color: var(--usuzumi); }
+.code.long { font-size: clamp(22px, 7vw, 32px); letter-spacing: 0.1em; margin-right: -0.1em; text-align: center; overflow-wrap: anywhere; }
+.wait-note { margin: 14px 0 0; max-width: 34em; font-size: 12px; line-height: 1.7; color: var(--usuzumi); text-align: center; }
+#wait-leave { margin-top: 18px; font-size: 13px; }
+
+.lobby-conn { width: min(460px, 100%); display: flex; flex-direction: column; align-items: center; gap: 18px; }
+.conn-line { margin: 0; display: flex; align-items: flex-start; gap: 12px; font-size: 15px; line-height: 1.6; text-align: left; }
+.lobby-conn[data-s='lost'] .conn-line { color: #e9a493; }
+.lobby-conn[data-s='lost'] .spin { display: none; }
+.conn-actions { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 10px 14px; }
+.conn-actions .btn { padding: 12px 18px; font-size: 14px; }
+.lobby-conn:not([data-s='lost']):not([data-s='searching']) #conn-retry { display: none; }
+
+.spin { flex: none; width: 14px; height: 14px; margin-top: 0.3em; border-radius: 50%; border: 2px solid var(--kin-soft); border-top-color: var(--kin); animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* 見出しの接続表示: 点の色で状態（緑 = つながっている、金 = つないでいる、朱 = 切れている） */
+.net { display: inline-flex; align-items: center; gap: 6px; margin-right: 10px; font-size: 11px; letter-spacing: 0.06em; color: var(--usuzumi); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.net i { width: 8px; height: 8px; border-radius: 50%; background: var(--kin); animation: breathe 1.6s ease-in-out infinite; }
+.net[data-s='ok'] i { background: #6fbf8a; animation: none; }
+.net[data-s='lost'] i, .net[data-s='left'] i { background: var(--shu); animation: none; }
+.net[data-s='lost'], .net[data-s='left'] { color: #e9a493; }
+
+.leave-btn { margin-left: 10px; padding: 8px 12px; font: 500 12px/1 var(--f-ui); letter-spacing: 0.15em; color: var(--usuzumi); background: none; border: 1px solid #ffffff26; cursor: pointer; }
+.leave-btn:hover { color: var(--gofun); border-color: #ffffff55; }
+
+/* 切れているあいだの帯（盤面の上に重ねる。並びは動かさない） */
+.net-bar { position: fixed; top: 74px; left: 50%; z-index: 1050; transform: translateX(-50%); width: min(640px, calc(100vw - 24px));
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 16px; font-size: 14px; line-height: 1.5;
+  background: #0b1020f2; border: 1px solid var(--kin-soft); box-shadow: 0 10px 30px #0008; animation: fade 0.2s; }
+.net-bar[data-s='lost'], .net-bar[data-s='left'] { border-color: #c8452f99; }
+.net-bar[data-s='lost'] .spin, .net-bar[data-s='left'] .spin { display: none; }
+#net-bar-text { flex: 1 1 14em; }
+.net-bar-actions { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.net-bar-actions .btn { padding: 9px 14px; font-size: 13px; }
+.net-bar-actions .link-btn { font-size: 13px; }
+
+@media (max-width: 820px) {
+  .net { margin-right: 2px; font-size: 10px; gap: 4px; }
+  .net .net-text { display: none; }
+  .net[data-s='ok'] .net-text { display: inline; }
+  .leave-btn { margin: 0; padding: 6px 7px; font-size: 10px; letter-spacing: 0.04em; }
+  .net-bar { top: 58px; padding: 10px 12px; font-size: 13px; }
+}
+@media (max-width: 400px) { .net[data-s='ok'] .net-text { display: none; } }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 3s; } .net i { animation: none; } }
+
+/* ===== 合言葉・QR・回線チェック・席外し・観戦 ===== */
+.join .join-pass { flex: 0 1 8.5em; min-width: 6.5em; }
+.join-help.warn { color: #e9c37a; }
+.room-pass, .room-common { margin: -14px 0 18px; font-size: 12px; letter-spacing: 0.08em; text-align: center; line-height: 1.6; }
+.room-pass { color: var(--kin); }
+.room-common { color: #e9c37a; max-width: 30em; }
+.qr-btn { margin-top: 14px; font-size: 13px; }
+.qr-box { margin-top: 12px; display: flex; flex-direction: column; align-items: center; gap: 8px; font-size: 12px; color: var(--usuzumi); }
+.qr-box p { margin: 0; }
+.qr { width: 184px; height: 184px; background: #fff; padding: 0; border-radius: 4px; }
+.qr svg { width: 100%; height: 100%; display: block; }
+
+.netcheck-link { width: 100%; margin: 2px 0 0; font-size: 12px; text-align: center; }
+.netcheck { width: 100%; text-align: left; padding: 12px 14px; border: 1px solid #ffffff1a; background: #0b10204d; font-size: 13px; }
+.netcheck-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.netcheck-list li { display: grid; grid-template-columns: 1.4em 1fr; column-gap: 6px; row-gap: 2px; line-height: 1.5; }
+.netcheck-list li::before { grid-row: span 2; font-weight: 700; text-align: center; }
+.netcheck-list li[data-s='run']::before { content: '…'; color: var(--kin); }
+.netcheck-list li[data-s='ok']::before { content: '○'; color: #6fbf8a; }
+.netcheck-list li[data-s='warn']::before { content: '△'; color: #e9c37a; }
+.netcheck-list li[data-s='ng']::before { content: '×'; color: #ff8a70; }
+.netcheck-list b { font-weight: 500; }
+.netcheck-list span { color: var(--usuzumi); font-size: 12px; }
+.netcheck-sum { margin: 10px 0 0; font-size: 12px; line-height: 1.6; color: var(--gofun); }
+
+.away { font-style: normal; font-size: 11px; letter-spacing: 0.1em; color: #e9c37a; border: 1px solid #e9c37a66; padding: 2px 7px; }
+.spec-count { margin-right: 10px; font-size: 11px; letter-spacing: 0.08em; color: var(--usuzumi); white-space: nowrap; }
+body.spectating #btn-stamp, body.spectating #stamp-pal, body.spectating .chat { display: none !important; }
+
+@media (max-width: 820px) {
+  .spec-count { margin-right: 2px; font-size: 10px; }
+  .away { font-size: 9px; padding: 1px 5px; letter-spacing: 0.04em; }
+}
+@media (max-width: 420px) {
+  .join { flex-wrap: wrap; }
+  .join #join-code { flex: 1 1 100%; }
+  .join .join-pass { flex: 1 1 auto; }
+}
+.leave-btn { white-space: nowrap; }
+/* スマホ: 観戦の人数と接続の表示は、点数の段の左右に置く（上の段を詰まらせない） */
+@media (max-width: 820px) {
+  .head { position: relative; }
+  .head .spec-count { position: absolute; left: 0; bottom: 6px; margin: 0; }
+  .head .net { position: absolute; right: 0; bottom: 6px; margin: 0; }
+  .net .net-text { display: inline; }
+  .net:not([data-s='ok']) .net-text { display: none; }
+}
+@media (max-width: 400px) { .net[data-s='ok'] .net-text { display: inline; } }

@@ -48,23 +48,46 @@
         <label><input type="radio" name="deal" value="balanced"> 点の取りやすさをそろえる<small>二人の手札の強さがそろうように配る</small></label>
         <label><input type="radio" name="deal" value="big"> 大きな役が出やすい<small>二人とも大きな役を狙える札がそろいやすい</small></label>
       </details>
-      <div class="divider"><span>招待コードがある方</span></div>
-      <form id="join-form" class="join">
-        <label for="join-code" class="sr-only">招待コード</label>
-        <input id="join-code" maxlength="6" placeholder="招待コード 6文字" autocomplete="off" spellcheck="false" />
-        <button type="submit" class="btn btn-line">参加する</button>
+      <div class="divider"><span>部屋の名前・招待コードで入る</span></div>
+      <form id="join-form" class="join" onsubmit="return false">
+        <label for="join-code" class="sr-only">部屋の名前または招待コード</label>
+        <input id="join-code" maxlength="20" placeholder="例: こいこい部屋、7K3QPX" autocomplete="off" spellcheck="false" enterkeyhint="go" />
+        <label for="join-pass" class="sr-only">合言葉（なくても可）</label>
+        <input id="join-pass" class="join-pass" maxlength="12" placeholder="合言葉（任意）" autocomplete="off" spellcheck="false" enterkeyhint="go" />
+        <button type="submit" class="btn btn-line">入る</button>
       </form>
+      <p id="join-help" class="join-help">二人で同じ名前を入れると、同じ部屋に入ります。先に入った人のルールで遊びます。合言葉を付けると、同じ名前のほかの人と混ざりません。</p>
+      <p class="netcheck-link"><button id="btn-netcheck" class="link-btn" type="button">つながらないときは: 回線をチェック</button></p>
+      <div id="netcheck" class="netcheck" hidden>
+        <ol id="netcheck-list" class="netcheck-list"></ol>
+        <p id="netcheck-sum" class="netcheck-sum"></p>
+      </div>
     </div>
 
     <div id="lobby-wait" class="lobby-wait" hidden>
-      <p class="eyebrow">招待コード</p>
+      <p class="eyebrow">部屋の名前</p>
       <p class="code" id="room-code"></p>
+      <p id="room-pass" class="room-pass" hidden>合言葉つき（招待リンクに入っています）</p>
+      <p id="room-common" class="room-common" hidden>よく使われる名前です。知らない人が入ってくることがあるので、合言葉を付けるのがおすすめです。</p>
       <div class="invite">
         <input id="invite-url" readonly aria-label="招待リンク" />
-        <button id="btn-copy" class="btn btn-line">リンクをコピー</button>
+        <button id="btn-copy" class="btn btn-line">リンクを送る</button>
       </div>
+      <button id="btn-qr" class="link-btn qr-btn" type="button">QRコードを出す</button>
+      <div id="qr-box" class="qr-box" hidden><div id="qr" class="qr" role="img" aria-label="招待リンクのQRコード"></div><p>相手のスマホのカメラで読み取ると、この部屋に入れます。</p></div>
       <p id="wait-rules" class="wait-rules"></p>
-      <p class="status"><span class="dot"></span>相手の参加を待っています</p>
+      <p class="status" role="status"><span class="dot"></span><span id="wait-status">相手の参加を待っています</span></p>
+      <p class="wait-note">相手が入るまで、この画面を開いたままにしてください。ほかのアプリに切り替えても、戻れば自動で部屋を開き直します。</p>
+      <button id="wait-leave" class="link-btn" type="button">部屋を出る</button>
+    </div>
+
+    <div id="lobby-conn" class="lobby-conn" hidden>
+      <p class="conn-line" role="status"><span class="spin" aria-hidden="true"></span><span id="lobby-conn-text"></span></p>
+      <div class="conn-actions">
+        <button id="conn-retry" class="btn btn-line" type="button">もう一度探す</button>
+        <button id="conn-host" class="btn btn-line" type="button" hidden>この名前で部屋をつくる</button>
+        <button id="conn-cancel" class="link-btn" type="button">やめる</button>
+      </div>
     </div>
     <p id="lobby-msg" class="lobby-msg" role="status"></p>
     <p class="credit"><button id="btn-intro" class="link-btn" type="button">オープニングを見る</button>　音声　VOICEVOX:青山龍星　札の絵　<a href="https://commons.wikimedia.org/wiki/Category:SVG_Hanafuda_with_traditional_colors_(red_border)" target="_blank" rel="noopener">Louie Mantia</a>（<a href="https://creativecommons.org/licenses/by-sa/4.0/deed.ja" target="_blank" rel="noopener">CC BY-SA 4.0</a>・比率を合わせて描き出し）</p>
@@ -75,20 +98,31 @@
     <header class="head">
       <div class="round"><span id="round-info"></span><span id="oya-info" class="muted"></span></div>
       <div class="scores">
-        <span class="who">あなた</span><strong id="score-me">0</strong><span class="mon">文</span>
+        <span class="who" id="score-me-name">あなた</span><strong id="score-me">0</strong><span class="mon">文</span>
         <span class="sep"></span>
         <strong id="score-opp">0</strong><span class="mon">文</span><span class="who" id="score-opp-name">相手</span>
       </div>
       <div class="head-right">
+        <span id="spec-count" class="spec-count" hidden></span>
+        <span id="net" class="net" data-s="idle" role="status" hidden><i aria-hidden="true"></i><span class="net-text"></span></span>
         <span id="turn-clock" class="turn-clock" hidden></span>
         <button id="btn-log" class="log-btn" type="button" aria-expanded="false">チャット</button>
         <button id="btn-sound" class="sound-btn" type="button" aria-pressed="true" title="効果音のオン・オフ">音</button>
         <div id="turn" class="turn"></div>
+        <button id="btn-leave" class="leave-btn" type="button" title="部屋を出る">退出</button>
       </div>
     </header>
+    <div id="net-bar" class="net-bar" role="alert" hidden>
+      <span class="spin" aria-hidden="true"></span><span id="net-bar-text"></span>
+      <span class="net-bar-actions">
+        <button id="net-retry" class="btn btn-line" type="button">再接続</button>
+        <button id="net-lobby" class="btn btn-line" type="button" hidden>ロビーに戻る</button>
+        <button id="net-leave" class="link-btn" type="button">部屋を出る</button>
+      </span>
+    </div>
 
     <div class="opp-row">
-      <div class="side-label"><span id="opp-name">相手</span> <em id="opp-koikoi" class="koikoi" hidden>こいこい中</em></div>
+      <div class="side-label"><span id="opp-name">相手</span> <em id="opp-koikoi" class="koikoi" hidden>こいこい中</em><em id="opp-away" class="away" hidden>画面を離れています</em></div>
       <div id="z-opp-hand" class="z z-opp-hand"></div>
       <div id="z-opp-cap" class="z z-cap">
         <div class="cap-labels"><span data-type="hikari">光 <b class="n">0</b></span><span data-type="tane">タネ <b class="n">0</b></span><span data-type="tan">短冊 <b class="n">0</b></span><span data-type="kasu">カス <b class="n">0</b></span></div>
@@ -115,7 +149,7 @@
       <div id="my-yaku" class="yaku-line"></div>
       <p id="hint" class="hint" aria-live="polite"></p>
       <div id="z-my-hand" class="z z-my-hand"></div>
-      <div class="side-label">あなた <em id="my-koikoi" class="koikoi" hidden>こいこい中</em></div>
+      <div class="side-label"><span id="me-name">あなた</span> <em id="my-koikoi" class="koikoi" hidden>こいこい中</em></div>
     </div>
 
     <aside class="log-panel">

@@ -2,7 +2,8 @@ import { CARDS } from './cards.js';
 import { cardFace, preloadCards } from './cardface.js';
 import { newGame, applyAction, viewFor, BIG_HAND, RULE_LABELS, DEAL_LABELS, normRules } from './game.js';
 import * as AI from './ai.js';
-import { Board, wait } from './board.js';
+import { Board, wait, whoName } from './board.js';
+import { runNetCheck } from './netcheck.js';
 import * as fx from './fx.js';
 import * as sound from './sound.js';
 import { maybePlayIntro, playIntro } from './intro.js';
@@ -47,22 +48,87 @@ function randomCode() {
 
 let roomRules = normRules();
 
+// ----- 部屋の名前 -----
+// 招待コード（6 文字）でも、好きな名前（「こいこい部屋」など、20 文字まで）でも入れる。
+// 英数字だけの名前はそのまま、それ以外は短い文字列に変えて、通信の仲介サーバー（PeerJS）の部屋 ID にする。
+// 合言葉（任意）を付けると「名前:合言葉」を部屋の ID にする。同じ名前でも合言葉が違えば別の部屋になる。
+const NAME_MAX = 20;
+const PASS_MAX = 12;
+function normName(raw) {
+  return String(raw || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toUpperCase().slice(0, NAME_MAX + PASS_MAX + 1);
+}
+function makeCode(name, pass) {
+  const n = normName(name).replace(/:/g, '').slice(0, NAME_MAX);
+  const k = normName(pass).replace(/[:\s]/g, '').slice(0, PASS_MAX);
+  return n && k ? `${n}:${k}` : n;
+}
+const roomLabel = (code) => String(code).split(':')[0];
+const hasPass = (code) => String(code).includes(':');
+// よく使われそうな名前: 知らない人と同じ部屋になりやすい
+const COMMON = ['こいこい', '花札', 'はなふだ', 'へや', '部屋', 'ROOM', 'TEST', 'テスト', 'あ', 'A', '1', '123', '1234', 'HANAFUDA', 'KOIKOI', 'こいこい部屋', '花札部屋'];
+function isCommonName(name) {
+  const n = normName(name);
+  return n.length <= 2 || COMMON.includes(n) || /^(.)\1*$/.test(n) || /^\d{1,4}$/.test(n);
+}
+function hash53(str, seed) {
+  let h1 = 0xdeadbeef ^ seed;
+  let h2 = 0x41c6ce57 ^ seed;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
+function peerIdFor(name) {
+  if (/^[A-Z0-9]{1,20}$/.test(name)) return PREFIX + name;
+  return `${PREFIX}n${hash53(name, 1).toString(36)}${hash53(name, 2).toString(36)}`;
+}
+function inviteHash(code) {
+  return String(code).split(':').map(encodeURIComponent).join(':');
+}
+function inviteUrl(code) {
+  return `${location.origin}${location.pathname}#${inviteHash(code)}`;
+}
+
 // ----- 再接続 -----
-// ・ゲストは端末ごとの合言葉（token）を覚えておき、つなぐたびに送る。ホストは同じ合言葉なら古い接続と入れ替える
-//   （ゲストが読み込み直したのに、ホスト側が古い接続を「まだ生きている」と思って断る、を防ぐ）。
-// ・両者 2.5 秒ごとに合図（ping）を送り、8 秒届かなければ切れたとみなす。
-// ・ゲストは切れたら自動でつなぎ直す。ホストは一手ごとに状態を保存し、読み込み直したらロビーの「前回の部屋に戻る」で
-//   同じ部屋コードを開き直す（コードがまだ前の接続に使われているあいだは、少し待ってやり直す）。
+// ・ゲストは端末ごとの合言葉（token）を覚えておき、つなぐたびに送る。ホストは同じ合言葉なら古い接続と入れ替える。
+// ・両者 2.5 秒ごとに合図（ping）を送り、相手は pong で返す（往復の時間を画面に出す）。8 秒届かなければ切れたとみなす。
+// ・ゲストは、つながらなければ待ち時間をのばしながら自動でやり直す（入る前は 1 分ほど探し続ける）。
+//   1 回の接続は 8 秒で打ち切る（つながりも切れもしないまま止まるのを防ぐ）。
+// ・ホストは一手ごとに状態を保存する。画面が裏に回って仲介サーバーから外れても、表に戻れば同じ部屋を開き直す。
+// ・どちらも「再接続」ボタンでいつでもやり直せる。「退出」で部屋を出ると相手にも伝わる。
 const HOST_SAVE = 'hf_host_room';
 const GUEST_TOKEN = 'hf_guest_token';
 const PING_MS = 2500;
 const DEAD_MS = 8000;
+const OPEN_MS = 8000;
+const SEARCH_MAX = 20; // 入る前に探す回数（3 秒おき、約 1 分）
+const REJOIN_MAX = 40; // 入ったあと、自動でつなぎ直す回数
 let guestToken = null; // ホスト: この部屋のゲストの合言葉
 let lastSeen = 0; // 相手から最後に何か届いた時刻
 let pingTimer = null;
-let roomCode = '';
-let joinedOnce = false; // ゲスト: 一度でも入れたか（入れたあとは、つながらなくても諦めずにやり直す）
+let roomCode = ''; // 部屋の名前（招待コードもこれ）
+let joinedOnce = false; // ゲスト: 一度でも入れたか
 let retryTimer = null;
+let openTimer = null;
+let attempt = 0; // ゲスト: 探した・つなぎ直した回数
+let stopped = false; // 相手が退出した・部屋が満員: 自動ではやり直さない
+let leaving = false;
+let rtt = 0; // 往復の時間（ミリ秒）
+
+// 今の接続を手放してから壊す
+function dropPeer() {
+  const old = peer;
+  const oldConn = conn;
+  peer = null;
+  conn = null;
+  clearInterval(pingTimer);
+  try { if (oldConn) oldConn.close(); } catch (_) { /* もう閉じている */ }
+  try { if (old) old.destroy(); } catch (_) { /* もう壊れている */ }
+}
 
 function myToken() {
   let tk = '';
@@ -74,21 +140,45 @@ function myToken() {
   return tk;
 }
 
+function linked() {
+  return Boolean(conn && conn.open && Date.now() - lastSeen < DEAD_MS);
+}
+
 function startPing(onDead) {
   clearInterval(pingTimer);
   lastSeen = Date.now();
   pingTimer = setInterval(() => {
-    if (conn && conn.open) conn.send({ type: 'ping' });
+    if (conn && conn.open) conn.send({ type: 'ping', t: Date.now() });
     if (Date.now() - lastSeen > DEAD_MS) onDead();
   }, PING_MS);
 }
 
+// ping / pong（どちらの側でも）。処理したら true
+function onLinkMsg(c, msg) {
+  if (msg.type === 'ping') {
+    if (msg.t) c.send({ type: 'pong', t: msg.t });
+    return true;
+  }
+  if (msg.type === 'pong') {
+    rtt = Math.max(1, Date.now() - msg.t);
+    renderNet();
+    return true;
+  }
+  return false;
+}
+
 function saveHost() {
-  if (!isHost || botMode || !state) return;
+  if (!isHost || botMode || !state || leaving) return;
   const { rng, ...rest } = state;
   try {
     localStorage.setItem(HOST_SAVE, JSON.stringify({ code: roomCode, rules: roomRules, guestToken, state: rest, t: Date.now() }));
   } catch (_) { /* 保存できなくても遊べる */ }
+}
+
+// このタブで開いていた部屋（読み込み直しても残り、ほかのタブとは分かれる）
+const HOST_TAB = 'hf_host_tab';
+function hostedHere(name) {
+  try { return sessionStorage.getItem(HOST_TAB) === name; } catch (_) { return false; }
 }
 
 function loadHostSave() {
@@ -99,13 +189,55 @@ function loadHostSave() {
   return null;
 }
 
+// ----- 接続の状態を画面に出す -----
+// connecting: 部屋をつくっている・つないでいる / searching: 部屋を探している / waiting: 相手を待っている（ホスト）
+// ok: つながっている / reconnecting: 切れたのでつなぎ直している / lost: 自動ではつながらない / left: 相手が退出した
+let net = { s: 'idle', text: '' };
+const NET_SHORT = { connecting: '接続しています', searching: '部屋を探しています', waiting: '相手を待っています', reconnecting: 'つなぎ直しています', lost: 'つながっていません', left: '相手が退出しました' };
+
+function setNet(s, text = '') {
+  net = { s, text };
+  if (s !== 'ok') rtt = 0;
+  renderNet();
+}
+
+function renderNet() {
+  const { s, text } = net;
+  const show = !botMode && s !== 'idle';
+  // 見出しの小さな表示
+  const pill = $('net');
+  pill.hidden = !show;
+  pill.dataset.s = s;
+  const label = s === 'ok' ? `接続中${rtt ? ` ${rtt}ms` : ''}` : NET_SHORT[s] || '';
+  pill.querySelector('.net-text').textContent = label;
+  pill.title = text || label;
+  // 対局中の帯（つながっていないときだけ）
+  const bar = $('net-bar');
+  const inGame = !$('table').hidden;
+  bar.hidden = !(show && inGame && s !== 'ok');
+  bar.dataset.s = s;
+  $('net-bar-text').textContent = text || label;
+  $('net-retry').hidden = s === 'left';
+  $('net-lobby').hidden = s !== 'left';
+  // ロビー（入る前・相手を待っているあいだ）
+  const box = $('lobby-conn');
+  const wait = !$('lobby-wait').hidden;
+  box.hidden = !(show && !inGame && !wait && s !== 'ok');
+  box.dataset.s = s;
+  $('lobby-conn-text').textContent = text || label;
+  $('conn-host').hidden = !(isHost === false && !joinedOnce && attempt >= 3);
+  const ws = $('wait-status');
+  if (ws) ws.textContent = s === 'waiting' || s === 'ok' ? '相手の参加を待っています' : text || label;
+}
+
+// ----- ホスト -----
 function createRoom() {
   resetSocial();
   isHost = true;
   roomRules = chosenRules();
   state = null;
   guestToken = null;
-  openHost(randomCode(), false);
+  openHost(randomCode(), { fresh: true });
 }
 
 function resumeRoom(saved) {
@@ -113,53 +245,155 @@ function resumeRoom(saved) {
   roomRules = normRules(saved.rules);
   state = { ...saved.state, rng: Math.random };
   guestToken = saved.guestToken;
-  openHost(saved.code, true);
+  openHost(saved.code, { resume: true });
 }
 
-function openHost(code, resuming, attempt = 0) {
+// 名前で入る: その名前の部屋がなければ自分がつくる（ルールは自分の設定）。あれば相手の部屋に入る。
+function enterRoom(raw) {
+  const name = normName(raw);
+  if (!name) return;
+  const saved = loadHostSave();
+  if (saved && saved.code === name && hostedHere(name)) return resumeRoom(saved);
+  resetSocial();
+  isHost = true;
+  roomRules = chosenRules();
+  state = null;
+  guestToken = null;
+  openHost(name, { enter: true });
+}
+
+// opts: fresh（新しくつくる）/ enter（名前で入る: 使われていれば参加に切りかえる）/ resume（前回の部屋）/ reopen（裏から戻った・再接続）
+function openHost(code, opts = {}, tries = 0) {
   roomCode = code;
+  stopped = false;
+  clearTimeout(retryTimer);
+  retryTimer = null;
   $('wait-rules').textContent = `ルール: ${rulesText(roomRules)}`;
-  lobbyMsg(resuming ? '前回の部屋を開き直しています…' : '');
   $('btn-create').disabled = true;
-  if (peer) peer.destroy();
-  peer = new Peer(PREFIX + code);
-  peer.on('open', () => {
-    $('invite-url').value = `${location.origin}${location.pathname}#${code}`;
-    $('room-code').textContent = code;
-    $('lobby-start').hidden = true;
-    $('lobby-wait').hidden = false;
-    lobbyMsg(resuming ? '相手がつなぎ直すのを待っています（相手の画面は自動でつなぎ直します）' : '');
-    if (resuming && state) showTable(), receive(viewFor(state, 0));
+  if (!state && $('lobby-wait').hidden) $('lobby-start').hidden = true;
+  setNet(opts.reopen && conn && conn.open ? 'ok' : 'connecting', opts.resume || opts.reopen ? '部屋を開き直しています…' : `部屋「${roomLabel(code)}」を開いています…`);
+  const keep = opts.reopen && conn && conn.open; // 相手とはつながったまま: 仲介サーバーへの登録だけやり直す
+  if (!keep) dropPeer();
+  else if (peer) { const old = peer; peer = null; try { old.disconnect(); } catch (_) { /* もう外れている */ } }
+  const p = new Peer(peerIdFor(code));
+  peer = p;
+  // 仲介サーバーにつながらないまま止まったら、開き直す
+  clearTimeout(openTimer);
+  openTimer = setTimeout(() => {
+    if (peer !== p || p.open || leaving) return;
+    if (tries >= 20) return onPeerError({ type: 'server-error' });
+    setNet(linked() ? 'ok' : 'reconnecting', `通信の仲介サーバーに時間がかかっています。もう一度試しています…（${tries + 1}回目）`);
+    openHost(code, opts, tries + 1);
+  }, OPEN_MS + 2000);
+  p.on('open', () => {
+    if (peer !== p) return;
+    clearTimeout(openTimer);
+    history.replaceState(null, '', `${location.pathname}${location.search}#${inviteHash(code)}`);
+    try { sessionStorage.setItem(HOST_TAB, code); } catch (_) { /* そのまま */ }
+    $('invite-url').value = inviteUrl(code);
+    const label = roomLabel(code);
+    $('room-code').textContent = label;
+    $('room-code').classList.toggle('long', label.length > (/^[\x20-\x7e]*$/.test(label) ? 8 : 4));
+    $('room-pass').hidden = !hasPass(code);
+    $('room-common').hidden = hasPass(code) || !isCommonName(label);
+    $('qr-box').hidden = true;
+    if (!state) {
+      $('lobby-start').hidden = true;
+      $('lobby-wait').hidden = false;
+      lobbyMsg('');
+    }
+    setNet(linked() ? 'ok' : 'waiting', state && guestToken ? '相手がつなぎ直すのを待っています（相手の画面は自動でつなぎ直します）' : '');
+    if (state && $('table').hidden) showTable(), receive(withClock(viewFor(state, 0)));
+    keepAwake(true);
   });
-  peer.on('connection', (c) => {
+  p.on('connection', (c) => {
     c.on('data', (msg) => {
       if (msg.type === 'hello') return acceptGuest(c, msg.token);
-      if (c !== conn) return;
+      if (c !== conn) return onSpectatorData(c, msg);
       lastSeen = Date.now();
+      if (onLinkMsg(c, msg)) return;
       if (msg.type === 'action') doAction(1, msg.action);
       else if (msg.type === 'stamp' || msg.type === 'chat') receiveSocial(msg);
+      else if (msg.type === 'leave') onOppLeft();
+      else if (msg.type === 'away') setOppAway(msg.away);
     });
   });
-  // 通信の仲介サーバーとの接続が切れたら、つなぎ直す（対局中の相手との接続はそのまま）
-  peer.on('disconnected', () => { if (!peer.destroyed) peer.reconnect(); });
-  peer.on('error', (err) => {
-    // 前の接続がまだ部屋コードを持っている: 少し待って開き直す
-    if (err.type === 'unavailable-id' && resuming && attempt < 20) {
-      lobbyMsg(`前回の部屋を開き直しています…（${attempt + 1}）`);
+  // 仲介サーバーから外れた（画面が裏に回ったなど）: 少し待って登録し直す。相手との接続はそのまま
+  p.on('disconnected', () => {
+    if (peer !== p || p.destroyed || leaving) return;
+    if (!linked()) setNet('reconnecting', '通信の仲介サーバーから外れました。つなぎ直しています…');
+    setTimeout(() => { if (peer === p && p.disconnected && !p.destroyed) { try { p.reconnect(); } catch (_) { /* 次の見回りで */ } } }, 1000);
+  });
+  p.on('error', (err) => {
+    if (peer !== p || leaving) return;
+    // 名前で入ろうとしたら、もう誰かがその名前の部屋を開いている: 参加する
+    if (err.type === 'unavailable-id' && opts.enter && !state) {
+      p.destroy();
+      joinRoom(code);
+      return;
+    }
+    // 前の接続がまだ部屋の名前を持っている（読み込み直した・裏から戻った直後）: 少し待って開き直す
+    if (err.type === 'unavailable-id' && (opts.resume || opts.reopen) && tries < 20) {
+      setNet(linked() ? 'ok' : 'reconnecting', `部屋を開き直しています…（${tries + 1}回目）`);
       clearTimeout(retryTimer);
-      retryTimer = setTimeout(() => openHost(code, true, attempt + 1), 3000);
+      retryTimer = setTimeout(() => { retryTimer = null; openHost(code, opts.resume ? { resume: true } : { reopen: true }, tries + 1); }, 3000);
+      return;
+    }
+    // 部屋を開いたあとの通信の失敗は、見回り（heal）でやり直す
+    if (state || !$('lobby-wait').hidden) {
+      if (!linked()) setNet('reconnecting', '通信が不安定です。つなぎ直しています…');
+      return;
+    }
+    // 部屋をつくる途中の失敗（仲介サーバーの調子が悪いなど）: 何度か自動でやり直す
+    if (['network', 'server-error', 'socket-error', 'socket-closed', 'disconnected'].includes(err.type) && tries < 4) {
+      setNet('connecting', `通信の仲介サーバーにつながりにくいようです。もう一度試しています…（${tries + 1}回目）`);
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => { retryTimer = null; openHost(code, opts, tries + 1); }, 1500 * (tries + 1));
       return;
     }
     onPeerError(err);
   });
 }
 
-function acceptGuest(c, token) {
-  const alive = conn && conn.open && Date.now() - lastSeen < DEAD_MS;
-  // 別の人が入ろうとしていて、今のゲストが生きているなら断る
-  if (guestToken && token !== guestToken && alive) {
+// ----- 観戦 -----
+// 二人そろった部屋にあとから入った人は観戦になる（4 人まで）。見えるのは場・取り札・点数だけ（手札はどちらも裏向き）。
+// 一度観戦で入った人は、つなぎ直しても観戦のまま（ゲストが切れている間に席を取らない）。
+const SPEC_MAX = 4;
+let spectators = []; // ホスト: [{ c, token, seen }]
+const specTokens = new Set();
+
+function specView() {
+  return { ...viewFor(state, 0), hand: [], myHandCount: state.hands[0].length, drawMatches: [], spectator: true, log: state.log.slice(-12) };
+}
+
+function addSpectator(c, token) {
+  spectators = spectators.filter((x) => x.token !== token && x.c.open);
+  if (spectators.length >= SPEC_MAX || !state) {
     c.send({ type: 'full' });
     setTimeout(() => c.close(), 500);
+    return;
+  }
+  specTokens.add(token);
+  const sp = { c, token, seen: Date.now() };
+  spectators.push(sp);
+  c.on('close', () => { spectators = spectators.filter((x) => x !== sp); broadcast(); });
+  toast('観戦の人が入りました');
+  broadcast();
+}
+
+function onSpectatorData(c, msg) {
+  const sp = spectators.find((x) => x.c === c);
+  if (!sp) return;
+  sp.seen = Date.now();
+  if (onLinkMsg(c, msg)) return;
+  if (msg.type === 'leave') { spectators = spectators.filter((x) => x !== sp); try { c.close(); } catch (_) { /* もう閉じている */ } broadcast(); }
+}
+
+function acceptGuest(c, token) {
+  const alive = linked();
+  // 二人そろっている（または観戦で入った人）: 観戦にする
+  if ((guestToken && token !== guestToken && alive) || specTokens.has(token)) {
+    addSpectator(c, token);
     return;
   }
   if (conn && conn !== c) {
@@ -168,98 +402,279 @@ function acceptGuest(c, token) {
   const back = Boolean(guestToken) && state != null;
   guestToken = token;
   conn = c;
-  c.on('close', () => { if (conn === c) toast('相手との接続が切れました。戻ってくるのを待っています'); });
+  setOppAway(false);
+  const lost = () => {
+    if (conn !== c || leaving) return;
+    setNet('waiting', '相手との接続が切れました。戻ってくるのを待っています（相手の画面は自動でつなぎ直します）');
+  };
+  c.on('close', lost);
   if (!state) state = newGame(Math.random, roomRules);
   showTable();
+  setNet('ok');
   broadcast();
   if (back) toast('相手が戻ってきました');
   startPing(() => {
     if (conn === c && c.open) {
       try { c.close(); } catch (_) { /* もう閉じている */ }
-      toast('相手との接続が切れました。戻ってくるのを待っています');
     }
+    lost();
   });
 }
 
-function joinRoom(code) {
-  resetSocial();
+// ----- ゲスト -----
+function joinRoom(raw, { retry = false } = {}) {
+  const name = normName(raw);
+  if (!name) return;
+  if (!retry) {
+    resetSocial();
+    joinedOnce = false;
+    attempt = 0;
+    stopped = false;
+  }
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  clearTimeout(openTimer);
   isHost = false;
-  code = code.trim().toUpperCase();
-  if (!code) return;
-  roomCode = code;
-  lobbyMsg('接続しています…');
-  if (peer) peer.destroy();
-  peer = new Peer();
-  peer.on('open', () => connectToHost());
-  peer.on('disconnected', () => { if (!peer.destroyed) peer.reconnect(); });
-  peer.on('error', (err) => {
-    // 一度入れた部屋なら、ホストが読み込み直しているだけかもしれないので、待ってやり直す
-    if (joinedOnce && (err.type === 'peer-unavailable' || err.type === 'network' || err.type === 'server-error')) {
-      scheduleRejoin();
-      return;
-    }
-    onPeerError(err);
+  roomCode = name;
+  setNet(joinedOnce ? 'reconnecting' : attempt ? 'searching' : 'connecting',
+    joinedOnce ? `つなぎ直しています…（${attempt + 1}回目）` : attempt ? `部屋「${roomLabel(name)}」を探しています…（${attempt + 1}回目）` : `部屋「${roomLabel(name)}」に接続しています…`);
+  // 毎回つくり直す（仲介サーバーから外れたままの古いものを使い回さない）。
+  // 先に手放してから壊す（壊すときに出る「切れた」の知らせで、またやり直しが始まらないように）
+  dropPeer();
+  const p = new Peer();
+  peer = p;
+  p.on('open', () => { if (peer === p) connectToHost(); });
+  // 仲介サーバーにつながらないまま止まることもあるので、これも打ち切る
+  openTimer = setTimeout(() => { if (peer === p && !p.open) guestFail({ type: 'timeout' }); }, OPEN_MS);
+  p.on('error', (err) => { if (peer === p) guestFail(err); });
+  p.on('disconnected', () => {
+    // 相手とつながっていれば困らない。つながっていなければ、やり直しに任せる
+    if (peer === p && !p.destroyed && !linked()) guestFail({ type: 'disconnected' });
   });
+  keepAwake(true);
 }
 
 function connectToHost() {
-  const c = peer.connect(PREFIX + roomCode, { reliable: true });
+  const c = peer.connect(peerIdFor(roomCode), { reliable: true });
   conn = c;
+  let ok = false;
+  clearTimeout(openTimer);
+  // つながりも切れもしないまま止まることがあるので、8 秒で打ち切る
+  openTimer = setTimeout(() => {
+    if (conn === c && !ok) {
+      try { c.close(); } catch (_) { /* もう閉じている */ }
+      guestFail({ type: 'timeout' });
+    }
+  }, OPEN_MS);
   c.on('open', () => {
     c.send({ type: 'hello', token: myToken() });
     startPing(() => {
-      if (conn === c) {
-        try { c.close(); } catch (_) { /* もう閉じている */ }
-        scheduleRejoin();
-      }
+      if (conn !== c) return;
+      try { c.close(); } catch (_) { /* もう閉じている */ }
+      guestFail({ type: 'dead' });
     });
   });
   c.on('data', (msg) => {
     if (conn !== c) return;
     lastSeen = Date.now();
+    if (onLinkMsg(c, msg)) return;
+    if (msg.type === 'state' && !ok) {
+      ok = true;
+      clearTimeout(openTimer);
+      attempt = 0;
+      setNet('ok');
+    }
     onGuestData(msg);
   });
-  c.on('close', () => { if (conn === c && joinedOnce) scheduleRejoin(); else if (conn === c) toast('相手との接続が切れました'); });
+  c.on('error', () => { if (conn === c) guestFail({ type: 'conn' }); });
+  c.on('close', () => { if (conn === c) guestFail({ type: 'closed' }); });
 }
 
-function scheduleRejoin() {
+// つながらなかった・切れた: 待ち時間をのばしながら、やり直す
+function guestFail(err) {
+  if (window.__net) (window.__fails ||= []).push(`${err.type}@${Math.round(performance.now())}`);
   clearInterval(pingTimer);
-  if (retryTimer) return;
-  toast('接続が切れました。つなぎ直しています…');
-  retryTimer = setTimeout(() => {
-    retryTimer = null;
-    if (!peer || peer.destroyed) return joinRoom(roomCode);
-    if (peer.disconnected) peer.reconnect();
-    connectToHost();
-  }, 2000);
+  clearTimeout(openTimer);
+  if (leaving || stopped || retryTimer) return;
+  if (['browser-incompatible', 'ssl-unavailable', 'invalid-id'].includes(err.type)) {
+    setNet('lost', 'このブラウザでは接続できません。別のブラウザでお試しください。');
+    return;
+  }
+  attempt++;
+  const max = joinedOnce ? REJOIN_MAX : SEARCH_MAX;
+  if (attempt >= max) {
+    setNet('lost', joinedOnce
+      ? '相手につながりません。相手の画面が閉じているかもしれません。「再接続」でもう一度試せます。'
+      : `部屋「${roomLabel(roomCode)}」が見つかりません。名前と合言葉を確かめるか、相手に部屋を開いてもらってから「もう一度探す」を押してください。`);
+    return;
+  }
+  const delay = joinedOnce ? Math.min(8000, 1000 * 2 ** Math.min(attempt - 1, 3)) : 3000;
+  const why = joinedOnce
+    ? `接続が切れました。つなぎ直しています…（${attempt}回目）`
+    : `部屋「${roomLabel(roomCode)}」を探しています…（${attempt}回目）${attempt >= 3 ? '　相手がまだ部屋を開いていないか、画面を閉じているかもしれません。' : ''}`;
+  setNet(joinedOnce ? 'reconnecting' : 'searching', why);
+  retryTimer = setTimeout(() => { retryTimer = null; joinRoom(roomCode, { retry: true }); }, delay);
 }
 
 function onPeerError(err) {
   const msg =
     {
-      'peer-unavailable': 'その部屋が見つかりません。招待コードを確かめてください。',
+      'peer-unavailable': 'その部屋が見つかりません。部屋の名前を確かめてください。',
       'unavailable-id': '部屋をつくれませんでした。もう一度押してください。',
       network: 'インターネットに接続できません。',
     }[err.type] || `接続できませんでした（${err.type}）`;
   $('btn-create').disabled = false;
+  $('lobby-start').hidden = false;
+  $('lobby-wait').hidden = true;
+  roomCode = ''; // 見回りでやり直さない
+  setNet('idle');
   lobbyMsg(msg);
   toast(msg);
 }
 
 function onGuestData(msg) {
   if (msg.type === 'state') {
-    if (!joinedOnce) joinedOnce = true;
-    else if (retryTimer == null && $('table').hidden === false) { /* つながったまま */ }
+    joinedOnce = true;
+    if (msg.view.spectator && !spectating) startSpectating();
+    if (msg.view.spectators != null) showSpecCount(msg.view.spectators);
     showTable();
+    renderNet();
     receive(msg.view);
   } else if (msg.type === 'error') {
     sending = false;
     toast(msg.message);
   } else if (msg.type === 'timeout') {
     toast('時間切れ。自動で打ちました');
-  } else if (msg.type === 'full') lobbyMsg('この部屋はすでに二人そろっています。');
-  else if (msg.type === 'stamp' || msg.type === 'chat') receiveSocial(msg);
+  } else if (msg.type === 'full') {
+    stopped = true;
+    setNet('lost', 'この部屋はいっぱいです（観戦も満員です）。別の名前の部屋をお使いください。');
+  } else if (msg.type === 'leave') {
+    if (spectating) setNet('left', 'プレイヤーが部屋を出ました。');
+    else onOppLeft();
+  } else if (msg.type === 'away') setOppAway(msg.away);
+  else if (msg.type === 'stamp' || msg.type === 'chat') { if (!spectating) receiveSocial(msg); }
 }
+
+// ----- 相手が画面を離れている -----
+function setOppAway(away) {
+  const el = $('opp-away');
+  if (!el) return;
+  const was = !el.hidden;
+  el.hidden = !away;
+  if (away && !was && !$('table').hidden) toast(spectating ? 'プレイヤーが画面を離れています' : '相手が画面を離れています');
+}
+function tellAway(away) {
+  if (botMode || spectating) return;
+  try { if (conn && conn.open) conn.send({ type: 'away', away }); } catch (_) { /* 届かなくてもよい */ }
+}
+
+// ----- 観戦する側 -----
+let spectating = false;
+function startSpectating() {
+  spectating = true;
+  document.body.classList.add('spectating');
+  $('score-me-name').textContent = 'ホスト';
+  $('score-opp-name').textContent = 'ゲスト';
+  $('me-name').textContent = 'ホスト';
+  $('opp-name').textContent = 'ゲスト';
+  toast('二人そろっているので、観戦で入りました');
+}
+function showSpecCount(n) {
+  const el = $('spec-count');
+  el.hidden = !n;
+  el.textContent = `観戦 ${n}人`;
+}
+
+// ----- いつでもやり直せるように -----
+// 見回り: 4 秒ごと・画面が表に戻ったとき・回線が戻ったときに、外れていればつなぎ直す
+function heal(force = false) {
+  if (botMode || leaving || !roomCode || peer == null) return;
+  if (isHost) {
+    if (peer.destroyed) return openHost(roomCode, state ? { reopen: true } : { fresh: true });
+    if (peer.disconnected) {
+      try { peer.reconnect(); } catch (_) { openHost(roomCode, { reopen: true }); }
+      return;
+    }
+    // ボタン: 仲介サーバーへの登録を確かめ直す（相手とつながっていなければ開き直す）
+    if (force && !linked()) openHost(roomCode, { reopen: true });
+  } else {
+    if (linked()) return;
+    if (force) {
+      stopped = false;
+      attempt = 0;
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      joinRoom(roomCode, { retry: true });
+    }
+  }
+}
+
+function retryNow() {
+  toast('つなぎ直しています…');
+  heal(true);
+}
+
+function onOppLeft() {
+  if (isHost) {
+    // 席を空ける（招待リンクで別の人が入れば、続きから遊べる）。持ち時間も止める
+    guestToken = null;
+    armTurnTimer();
+  } else {
+    stopped = true;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  try { conn && conn.close(); } catch (_) { /* もう閉じている */ }
+  conn = null;
+  clearInterval(pingTimer);
+  setNet('left', isHost ? '相手が部屋を出ました。招待リンクから別の人が入ると、続きから遊べます。' : '相手が部屋を出ました。');
+  toast('相手が部屋を出ました');
+}
+
+// 部屋を出る（CPU 戦ではロビーに戻るだけ）
+function leaveRoom() {
+  const playing = !$('table').hidden && view && view.phase !== 'gameEnd';
+  if (playing && !confirm(botMode ? '対局をやめてロビーに戻りますか？' : '部屋を出ますか？\n対局はここで終わり、相手にも伝わります。')) return;
+  leaving = true;
+  clearTimeout(retryTimer);
+  clearTimeout(openTimer);
+  try { localStorage.removeItem(HOST_SAVE); sessionStorage.removeItem(HOST_TAB); } catch (_) { /* そのまま */ }
+  try { if (conn && conn.open) conn.send({ type: 'leave' }); } catch (_) { /* 届かなくてもよい */ }
+  setTimeout(() => {
+    try { if (peer) peer.destroy(); } catch (_) { /* もう閉じている */ }
+    location.replace(location.pathname);
+  }, 250);
+}
+
+// 画面を消さない（対局中にスマホが眠ると接続が切れやすいため）。使えない環境では何もしない
+let wakeLock = null;
+async function keepAwake(on) {
+  try {
+    if (on && !wakeLock && 'wakeLock' in navigator && document.visibilityState === 'visible') {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) {
+      await wakeLock.release();
+    }
+  } catch (_) { /* 許可されないこともある */ }
+}
+
+// 動作確認用（?debug）: 接続を外から切って、つなぎ直しを試せるようにする
+if (new URLSearchParams(location.search).has('debug')) window.__net = { get peer() { return peer; }, get conn() { return conn; }, get net() { return net; }, get specs() { return spectators.map((x) => x.c.open); } };
+
+setInterval(() => heal(false), 4000);
+document.addEventListener('visibilitychange', () => {
+  if (!botMode && roomCode) tellAway(document.visibilityState !== 'visible');
+  if (document.visibilityState !== 'visible' || botMode || !roomCode) return;
+  keepAwake(true);
+  // 裏から戻った: すぐ確かめる（ゲストはつながっていなければ、待たずにやり直す）
+  if (!isHost && !linked() && !stopped) heal(true);
+  else heal(false);
+});
+// 長く裏にあると visibilitychange が来ないことがあるので、戻ってきた合図はほかにも拾う
+window.addEventListener('pagehide', () => tellAway(true));
+['pageshow', 'focus'].forEach((ev) => window.addEventListener(ev, () => { if (roomCode && !botMode && !isHost && !linked() && !stopped && !retryTimer) heal(true); else heal(false); }));
+window.addEventListener('online', () => { if (roomCode && !botMode && !linked() && !stopped) heal(true); });
 
 function doAction(p, action) {
   try {
@@ -322,7 +737,10 @@ function withClock(v) {
 function broadcast() {
   armTurnTimer();
   receive(withClock(viewFor(state, 0)));
-  if (conn && conn.open) conn.send({ type: 'state', view: withClock(viewFor(state, 1)) });
+  const specs = spectators.length;
+  if (conn && conn.open) conn.send({ type: 'state', view: { ...withClock(viewFor(state, 1)), spectators: specs } });
+  for (const sp of spectators) if (sp.c.open) sp.c.send({ type: 'state', view: withClock(specView()) });
+  showSpecCount(specs);
   saveHost();
   if (botMode) scheduleBot();
 }
@@ -381,7 +799,12 @@ function send(action) {
   $('modal').hidden = true;
   board.decorate({});
   if (isHost) doAction(0, action);
-  else conn.send({ type: 'action', action });
+  else if (conn && conn.open) conn.send({ type: 'action', action });
+  else {
+    sending = false;
+    toast('接続が切れています。つながり直してから打ってください');
+    heal(true);
+  }
 }
 
 // ===== 卓 =====
@@ -458,19 +881,19 @@ window.addEventListener('resize', () => {
   if (board.model) board.render({ instant: true });
 });
 
-const isMyTurn = (v) => v.turn === v.me;
+const isMyTurn = (v) => v.turn === v.me && !v.spectator;
 
 function updateHead(v, early = false) {
   const me = v.me;
   $('round-info').textContent = `第${KANJI[v.round] ?? v.round}局 ／ ${KANJI[v.totalRounds] ?? v.totalRounds}局`;
   $('rules-info').textContent = `ルール: ${rulesText(normRules(v.rules))}`;
-  $('oya-info').textContent = `親　${v.oya === me ? 'あなた' : '相手'}`;
+  $('oya-info').textContent = `親　${whoName(v.oya, v)}`;
   if (early) return; // 点数や手番はアニメーションが終わってから更新する
   $('score-me').textContent = v.scores[me];
   $('score-opp').textContent = v.scores[1 - me];
   const ended = v.phase === 'roundEnd' || v.phase === 'gameEnd';
   const turn = $('turn');
-  turn.textContent = ended ? '局の終わり' : isMyTurn(v) ? 'あなたの番' : '相手の番';
+  turn.textContent = ended ? '局の終わり' : `${whoName(v.turn, v)}の番`;
   turn.classList.toggle('mine', !ended && isMyTurn(v));
   $('opp-koikoi').hidden = !v.koikoi[1 - me];
   $('my-koikoi').hidden = !v.koikoi[me];
@@ -484,7 +907,7 @@ function onSettled(v) {
   updateHead(v);
   const [meName, oppName] = v.me === 0 ? ['ホスト', 'ゲスト'] : ['ゲスト', 'ホスト'];
   $('log').innerHTML = v.log
-    .map((l) => l.replaceAll(meName, 'あなた').replaceAll(oppName, '相手'))
+    .map((l) => (v.spectator ? l : l.replaceAll(meName, 'あなた').replaceAll(oppName, '相手')))
     .map((l) => `<div>${escapeHtml(l)}</div>`)
     .join('');
   $('log').scrollTop = $('log').scrollHeight;
@@ -513,7 +936,7 @@ function refreshMarks(hoverId = null) {
   board.decorate({ playable: canPlay ? v.hand : [], targets, selected, glow, armed });
 
   const armedMatches = armed != null ? matchesIn(v.field, armed).length : 0;
-  $('hint').textContent =
+  $('hint').textContent = v.spectator ? '観戦中です。' :
     selected != null
       ? '重ねる札を場から選んでください。手札をもう一度押すと取り消せます。'
       : armed != null
@@ -612,9 +1035,9 @@ function renderModal(v) {
     const why = [big ? `${BIG_HAND}文以上で2倍` : '', oppKoikoi ? 'こいこい返しで2倍' : ''].filter(Boolean).join('・');
     return { pts, why };
   };
-  const oyaName = (p) => (p === me ? 'あなた' : '相手');
+  const oyaName = (p) => whoName(p, v);
 
-  if (v.phase === 'koikoi' && v.turn === me) {
+  if (v.phase === 'koikoi' && v.turn === me && !v.spectator) {
     const base = total(v.yaku[me]);
     const { pts, why } = scoring(base, v.koikoi[1 - me]);
     $('modal-eyebrow').textContent = '役ができました';
@@ -638,7 +1061,7 @@ function renderModal(v) {
         `<p class="note">親は${oyaName(r.oya)}のままです。</p>`;
     } else {
       $('modal-eyebrow').textContent = `第${KANJI[v.round]}局`;
-      $('modal-title').textContent = r.winner === me ? 'あなたの上がり' : '相手の上がり';
+      $('modal-title').textContent = `${whoName(r.winner, v)}の上がり`;
       const why = r.special
         ? `${r.special}（${r.months.map((m) => `${m}月`).join('・')}）で配られた時点の上がり`
         : [r.big ? `${BIG_HAND}文以上で2倍` : '', r.doubled ? 'こいこい返しで2倍' : ''].filter(Boolean).join('・');
@@ -651,9 +1074,11 @@ function renderModal(v) {
     if (v.phase === 'gameEnd') {
       const a = v.scores[me];
       const b = v.scores[1 - me];
-      body += `<p class="final">${a > b ? 'あなたの勝ち' : a < b ? '相手の勝ち' : '引き分け'}　${a}文 対 ${b}文</p>`;
+      body += `<p class="final">${a > b ? `${whoName(me, v)}の勝ち` : a < b ? `${whoName(1 - me, v)}の勝ち` : '引き分け'}　${a}文 対 ${b}文</p>`;
     }
-    if (v.phase === 'gameEnd') {
+    if (v.spectator) {
+      $('modal-body').innerHTML = `${body}<p class="note">観戦中です。プレイヤーが次へ進むのを待っています。</p>`;
+    } else if (v.phase === 'gameEnd') {
       // 再戦は両者が「再戦する」を押したときだけ始まる
       const mine = v.rematch && v.rematch[me];
       const theirs = v.rematch && v.rematch[1 - me];
@@ -667,9 +1092,9 @@ function renderModal(v) {
       first = button('次の局へ', 'btn-shu', () => send({ type: 'next' }));
     }
   } else if (v.phase === 'koikoi') {
-    $('modal-eyebrow').textContent = '相手に役ができました';
-    $('modal-title').textContent = '相手が考えています';
-    $('modal-body').innerHTML = `${yakuList(v.yaku[1 - me])}<p class="note">あがるか、こいこいで続けるかを選んでいます。</p>`;
+    $('modal-eyebrow').textContent = `${whoName(v.turn, v)}に役ができました`;
+    $('modal-title').textContent = `${whoName(v.turn, v)}が考えています`;
+    $('modal-body').innerHTML = `${yakuList(v.yaku[v.turn])}<p class="note">あがるか、こいこいで続けるかを選んでいます。</p>`;
   } else {
     $('modal').hidden = true;
     return;
@@ -749,12 +1174,108 @@ setInterval(() => {
 $('btn-create').addEventListener('click', createRoom);
 $('join-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  joinRoom($('join-code').value);
+  const code = makeCode($('join-code').value, $('join-pass').value);
+  if (!code) return lobbyMsg('部屋の名前か招待コードを入れてください。');
+  lobbyMsg('');
+  $('lobby-start').hidden = true;
+  enterRoom(code);
 });
 $('btn-copy').addEventListener('click', async () => {
-  await navigator.clipboard.writeText($('invite-url').value);
+  const url = $('invite-url').value;
+  // スマホは共有メニュー（LINE などへそのまま送れる）。使えなければコピー
+  if (navigator.share && matchMedia('(pointer: coarse)').matches) {
+    try { await navigator.share({ title: '花札こいこい', text: `花札こいこいの部屋「${roomLabel(roomCode)}」に招待します`, url }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  try { await navigator.clipboard.writeText(url); } catch (_) { $('invite-url').select(); document.execCommand('copy'); }
   $('btn-copy').textContent = 'コピーしました';
-  setTimeout(() => ($('btn-copy').textContent = 'リンクをコピー'), 2000);
+  setTimeout(() => ($('btn-copy').textContent = 'リンクを送る'), 2000);
+});
+// 招待の QR コード（読み込みに時間がかからないよう、押したときに初めて部品を読み込む）
+let qrLib = null;
+function loadQrLib() {
+  if (window.qrcode) return Promise.resolve(window.qrcode);
+  if (!qrLib) {
+    qrLib = new Promise((ok, no) => {
+      const sc = document.createElement('script');
+      sc.src = 'https://unpkg.com/qrcode-generator@1.4.4/qrcode.js';
+      sc.onload = () => ok(window.qrcode);
+      sc.onerror = () => { qrLib = null; no(new Error('qr')); };
+      document.head.appendChild(sc);
+    });
+  }
+  return qrLib;
+}
+$('btn-qr').addEventListener('click', async () => {
+  const box = $('qr-box');
+  if (!box.hidden) { box.hidden = true; $('btn-qr').textContent = 'QRコードを出す'; return; }
+  try {
+    const qrcode = await loadQrLib();
+    const qr = qrcode(0, 'M');
+    qr.addData(unescape(encodeURIComponent($('invite-url').value))); // 日本語の部屋名も読めるよう UTF-8 で
+    qr.make();
+    $('qr').innerHTML = qr.createSvgTag({ cellSize: 6, margin: 3, scalable: true });
+    box.hidden = false;
+    $('btn-qr').textContent = 'QRコードを閉じる';
+  } catch (_) {
+    toast('QRコードを作れませんでした。リンクを送ってください');
+  }
+});
+
+// よくある名前なら、合言葉をすすめる
+function syncJoinHelp() {
+  const name = $('join-code').value;
+  const common = name.trim() && !$('join-pass').value.trim() && isCommonName(name);
+  const help = $('join-help');
+  help.classList.toggle('warn', Boolean(common));
+  help.textContent = common
+    ? `「${normName(name)}」はよく使われる名前です。知らない人と同じ部屋にならないよう、合言葉も入れるのがおすすめです（相手にも同じ合言葉を伝えてください）。`
+    : '二人で同じ名前を入れると、同じ部屋に入ります。先に入った人のルールで遊びます。合言葉を付けると、同じ名前のほかの人と混ざりません。';
+}
+['join-code', 'join-pass'].forEach((id) => $(id).addEventListener('input', syncJoinHelp));
+
+// 回線チェック
+$('btn-netcheck').addEventListener('click', async () => {
+  const btn = $('btn-netcheck');
+  const list = $('netcheck-list');
+  const box = $('netcheck');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  box.hidden = false;
+  list.innerHTML = '';
+  $('netcheck-sum').textContent = '';
+  const row = (key, st, title, text) => {
+    let li = list.querySelector(`[data-k="${key}"]`);
+    if (!li) { li = document.createElement('li'); li.dataset.k = key; list.appendChild(li); }
+    li.dataset.s = st;
+    li.innerHTML = `<b>${title}</b><span></span>`;
+    li.querySelector('span').textContent = text;
+  };
+  const r = await runNetCheck(row);
+  $('netcheck-sum').textContent = !r.basic
+    ? '×の項目があります。Wi-Fi に切り替える・ブラウザを変える・少し時間をおく、を試してください。'
+    : r.natOk
+      ? 'この端末は問題なく対戦できます。つながらないときは、相手の端末でもチェックしてもらってください。'
+      : 'この端末から対戦できます。ただ、相手も直接つながりにくい回線だと、つながらないことがあります。そのときはどちらかが Wi-Fi に切り替えてください。';
+  btn.disabled = false;
+  btn.textContent = 'もう一度チェックする';
+});
+
+// 再接続・退出
+['net-retry', 'conn-retry'].forEach((id) => $(id).addEventListener('click', retryNow));
+['btn-leave', 'net-leave', 'net-lobby', 'conn-cancel', 'wait-leave'].forEach((id) => $(id).addEventListener('click', leaveRoom));
+$('conn-host').addEventListener('click', () => {
+  // 見つからない名前の部屋を、自分でつくって相手を待つ
+  const name = roomCode;
+  stopped = true;
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  dropPeer();
+  resetSocial();
+  isHost = true;
+  roomRules = chosenRules();
+  state = null;
+  guestToken = null;
+  openHost(name, { enter: true });
 });
 
 fx.initFx();
@@ -845,8 +1366,16 @@ if (params.has('cpu') || labMode) {
   const lv = params.get('cpu');
   startCpu(AI.LEVELS[lv] ? lv : 'normal', normRules(fromUrl));
 } else if (hashCode) {
-  $('join-code').value = hashCode;
-  joinRoom(hashCode);
+  // 招待リンク: 前回自分が開いていた部屋なら開き直す。そうでなければ参加する（見つかるまで 1 分ほど探す）
+  let name = hashCode;
+  try { name = hashCode.split(':').map(decodeURIComponent).join(':'); } catch (_) { /* そのまま */ }
+  name = normName(name);
+  $('join-code').value = roomLabel(name);
+  $('lobby-start').hidden = true;
+  const saved = loadHostSave();
+  if (saved && saved.code === name && hostedHere(name)) resumeRoom(saved);
+  else if (hostedHere(name)) { isHost = true; roomRules = chosenRules(); openHost(name, { enter: true }); } // 相手を待っていた部屋を読み込み直した
+  else joinRoom(name);
 } else {
   // 初めて開いたときだけオープニング映像（招待リンクで来た人は、すぐ参加できるよう流さない）
   maybePlayIntro();
@@ -855,7 +1384,7 @@ if (params.has('cpu') || labMode) {
   if (saved) {
     const b = $('btn-resume');
     b.hidden = false;
-    b.textContent = `前回の部屋に戻る（${saved.code}・第${KANJI[saved.state.round] || ''}局）`;
+    b.textContent = `前回の部屋に戻る（${roomLabel(saved.code)}・第${KANJI[saved.state.round] || ''}局）`;
     b.addEventListener('click', () => { b.hidden = true; resumeRoom(saved); });
   }
 }

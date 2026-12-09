@@ -15,9 +15,17 @@ export const wait = (ms) =>
 const TYPES = ['hikari', 'tane', 'tan', 'kasu'];
 const CAP_FRACTIONS = [0.18, 0.25, 0.25, 0.32]; // 光・タネ・短冊・カス の横幅の割合（CSSの列幅と一致）
 
+// 観戦中は「あなた・相手」ではなく「ホスト・ゲスト」と呼ぶ
+export function whoName(p, v) {
+  if (v.spectator) return p === 0 ? 'ホスト' : 'ゲスト';
+  return p === v.me ? 'あなた' : '相手';
+}
+
 function modelFrom(v) {
   return {
     me: v.me,
+    spec: Boolean(v.spectator),
+    specMine: v.spectator ? v.myHandCount || 0 : 0, // 観戦: ホストの手札は裏向きの枚数だけ
     hand: [...v.hand],
     opp: v.oppHandCount,
     field: [...v.field],
@@ -73,7 +81,7 @@ export class Board {
     if (!this.model || events.some((e) => e.t === 'deal')) {
       await this.deal(view);
       if (view.result && view.result.special) {
-        await this.hooks.yaku([{ name: view.result.special, points: view.result.points }], view.result.winner === view.me ? 'あなた' : '相手');
+        await this.hooks.yaku([{ name: view.result.special, points: view.result.points }], whoName(view.result.winner, view));
       }
     } else if (sequential) {
       for (const e of events) await this.step(e);
@@ -86,7 +94,7 @@ export class Board {
       for (const p of [view.me, 1 - view.me]) {
         const before = new Set(prev.yaku[p].map((y) => y.name));
         const fresh = view.yaku[p].filter((y) => !before.has(y.name));
-        if (fresh.length) await this.hooks.yaku(fresh, p === view.me ? 'あなた' : '相手');
+        if (fresh.length) await this.hooks.yaku(fresh, whoName(p, view));
       }
     }
     this.setBusy(false);
@@ -100,7 +108,12 @@ export class Board {
     const mine = e.p === m.me;
     if (e.t === 'play') {
       const spawn = {};
-      if (mine) m.hand = m.hand.filter((id) => id !== e.card);
+      if (mine && m.specMine) {
+        // 観戦: 裏向きの手札の一枚から出てくる
+        const hr = this.rect(this.zones.myHand);
+        spawn[e.card] = { cx: hr.x + hr.w / 2, cy: hr.y + hr.h / 2, s: 1 };
+        m.specMine -= 1;
+      } else if (mine) m.hand = m.hand.filter((id) => id !== e.card);
       else {
         spawn[e.card] = this.oppHandCenter(m.opp - 1, m.opp);
         m.opp -= 1;
@@ -138,7 +151,7 @@ export class Board {
       await wait(700);
     } else if (e.t === 'koikoi') {
       this.hooks.sound('koikoi');
-      await this.hooks.announce('こいこい', mine ? 'あなた' : '相手');
+      await this.hooks.announce('こいこい', whoName(e.p, { spectator: m.spec, me: m.me }));
     }
   }
 
@@ -274,14 +287,15 @@ export class Board {
     const narrow = window.innerWidth <= 820;
     const hs = Math.min(narrow ? 1.45 : 1.12, (hr.h - 10) / H, narrow ? (hr.w / 4.2) / W : 9); // スマホは余った高さの分だけ大きく
     const hw = W * hs;
-    const n = m.hand.length;
+    const handKeys = m.specMine ? Array.from({ length: m.specMine }, (_, i) => `mb${i}`) : m.hand;
+    const n = handKeys.length;
     const hstep = n > 1 ? Math.min(hw + W * 0.16, (hr.w - hw) / (n - 1)) : 0;
     const htotal = hw + hstep * (n - 1);
-    m.hand.forEach((id, i) => {
+    handKeys.forEach((id, i) => {
       // ゆるい扇形に並べる（手に持っているように）
       const d = i - (n - 1) / 2;
       const arc = narrow ? 0.35 : 0.8; // スマホは扇を浅くして画面の下にはみ出さない
-      add(id, id, { cx: hr.x + (hr.w - htotal) / 2 + hw / 2 + hstep * i, cy: hr.y + hr.h / 2 + d * d * arc - (narrow ? 3 : 0), s: hs, rot: d * (narrow ? 1.0 : 1.4) }, { z: 60 + i });
+      add(id, m.specMine ? null : id, { cx: hr.x + (hr.w - htotal) / 2 + hw / 2 + hstep * i, cy: hr.y + hr.h / 2 + d * d * arc - (narrow ? 3 : 0), s: hs, rot: d * (narrow ? 1.0 : 1.4) }, m.specMine ? { down: true, z: 60 + i } : { z: 60 + i });
     });
 
     // 相手の手札（裏向き）
